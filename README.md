@@ -67,7 +67,7 @@ server. The owner must opt in by writing `true` to the world's
 `sunrise-mod-data/sce-orb/allow-remote.txt`. Remote editors need OP level 2.
 World placement requires Creative mode or operator permissions.
 
-Version 1.0.0 targets [Sunrise Dev `dev-2026-11-26-ba1f24e`](https://github.com/sunrise-org/sunrise/releases/tag/dev-2026-11-26-ba1f24e) and the
+Version 1.0.1 targets [Sunrise Dev `dev-2026-11-26-ba1f24e`](https://github.com/sunrise-org/sunrise/releases/tag/dev-2026-11-26-ba1f24e) and the
 [matching SDK](https://github.com/sunrise-org/sunrise/releases/tag/sdk-ba1f24e4ad41246b558230aa665539dc768b1287). Run `scripts/build-packages.sh` to build the standalone archive under
 `client/target/sunrise-mod/`.
 

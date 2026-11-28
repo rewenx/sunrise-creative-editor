@@ -8,7 +8,7 @@ one Sunrise native mod.
 
 ## Version and development
 
-Version 1.0.0 targets Sunrise Dev `dev-2026-11-26-ba1f24e` with SDK
+Version 1.0.1 targets Sunrise Dev `dev-2026-11-26-ba1f24e` with SDK
 `ba1f24e4ad41246b558230aa665539dc768b1287`.
 Build with `scripts/build-packages.sh` using the matching Sunrise mod tool.
 Run Rust unit tests in `client/` with the matching SDK installed.
@@ -22,5 +22,10 @@ resources, and evidence folder as arguments.
 and listing screenshots. Main is the default branch. Release tags use
 `sunrise_creative_editor/v<version>` and trigger Sunrise's reusable signing
 workflow. The registry reviews the published package and listing bundle.
+Version 1.0.1 updates the listing gallery. The Smooth Quartz and Rainbow
+Concrete torus screenshots are consecutive in `client/page.toml`.
 For rollback, reinstall the signed package from the previous release
 that fits the active game build.
+
+## Current Version
+Current version: 1.0.1

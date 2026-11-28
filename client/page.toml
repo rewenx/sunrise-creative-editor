@@ -11,6 +11,30 @@ This release targets Sunrise Dev `dev-2026-11-26-ba1f24e` for Minecraft 26.3.
 """
 
 [[screenshots]]
+path = "page/06-rainbow-arch.png"
+caption = "A seven-band rainbow arch made in-game with SCE's Cylinder primitive and Fill tool."
+
+[[screenshots]]
+path = "page/01-primitives-torus.png"
+caption = "Set a torus to 27 × 5 × 27 and choose Smooth Quartz in the Primitives tab."
+
+[[screenshots]]
+path = "page/02-torus-placement-preview.png"
+caption = "Rotate the torus upright and preview its placement with the Orb of Creation."
+
+[[screenshots]]
+path = "page/03-torus-smooth-quartz.png"
+caption = "Before the gradient. The upright torus in Smooth Quartz."
+
+[[screenshots]]
+path = "page/05-torus-rainbow-concrete.png"
+caption = "After the gradient. The same torus and camera angle with Rainbow Concrete applied."
+
+[[screenshots]]
+path = "page/04-fill-rainbow-gradient.png"
+caption = "Set the Rainbow Concrete gradient to run downward with Randomness 1 for straight bands."
+
+[[screenshots]]
 path = "page/fill-gradient.png"
 caption = "Fill shows the selected replacement blocks and previews the gradient."
 

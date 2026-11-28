@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:item/generated",
+  "textures": {
+    "layer0": "sunrise_creative_editor:item/orb_of_creative_building"
+  }
+}

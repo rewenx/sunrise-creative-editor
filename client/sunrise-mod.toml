@@ -1,0 +1,32 @@
+id = "sunrise_creative_editor"
+name = "Sunrise Creative Editor"
+version = "1.0.0"
+side = "both"
+license = "MIT"
+
+[native]
+game = "26.3"
+sunrise = "ba1f24e4ad41246b558230aa665539dc768b1287"
+
+[[native.mixin]]
+id = "placement_keyboard"
+target = "sunrise_client::game::play_input::Game<'_>::key_press_canceled"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/controls.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+    { name = "key", ty = "winit::keyboard::KeyCode", value = "key" },
+    { name = "pressed", ty = "bool", value = "pressed" },
+    { name = "repeat", ty = "bool", value = "repeat" },
+]
+
+[[native.mixin]]
+id = "view_nightvision"
+target = "sunrise_client::game::options::Game<'_>::hold_fullbright"
+kind = "HEAD"
+cancellable = true
+helper = "src/mixins/fullbright.rs"
+bindings = [
+    { name = "game", ty = "&mut Game<'_>", value = "&mut *self" },
+]

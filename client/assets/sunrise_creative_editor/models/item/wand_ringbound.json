@@ -1,0 +1,6 @@
+{
+  "parent": "minecraft:item/generated",
+  "textures": {
+    "layer0": "sunrise_creative_editor:item/wand_ringbound"
+  }
+}

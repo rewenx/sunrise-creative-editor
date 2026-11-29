@@ -2,10 +2,11 @@ use mod_api::{Host, IPayloadContext, IPayloadHandler, PayloadBytes, PayloadHandl
 use mod_serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
-pub const UP: &str = "sunrise_creative_editor:edit_v3";
+pub const UP: &str = "sunrise_creative_editor:edit_v5";
 pub const DOWN: &str = "sunrise_creative_editor:result";
-pub const VERSION: &str = "3";
+pub const VERSION: &str = "5";
 pub const MAX_EDIT: usize = 65_536;
+pub const MIX_SLOTS: usize = 6;
 pub const PART: usize = 24_000;
 pub const MAX_MESSAGE: usize = 8 * 1024 * 1024;
 pub const MAX_REPLY: usize = 8_192;
@@ -58,6 +59,8 @@ impl Bounds {
 pub struct Fill {
     pub blocks: Vec<String>,
     pub include_air: bool,
+    pub exact_states: bool,
+    pub exposed_only: bool,
     pub materials: Vec<String>,
     pub style: FillStyle,
     #[serde(default = "preserve_states_default")]
@@ -73,6 +76,7 @@ fn preserve_states_default() -> bool {
 pub enum FillStyle {
     Solid,
     Gradient { direction: Point, dithering: u8 },
+    Weighted { weights: [u16; MIX_SLOTS] },
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -85,19 +89,53 @@ pub struct Voxel {
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(crate = "mod_serde")]
 pub enum Operation {
-    Fill { bounds: Bounds, fill: Fill },
-    Paste { blocks: Vec<(Point, Voxel)> },
+    Fill {
+        bounds: Bounds,
+        fill: Fill,
+    },
+    Paste {
+        blocks: Vec<(Point, Voxel)>,
+    },
+    Transfer {
+        source: Vec<(Point, Voxel)>,
+        blocks: Vec<(Point, Voxel)>,
+    },
 }
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(crate = "mod_serde")]
 pub enum Action {
     Status,
-    Apply { bounds: Bounds, fill: Fill },
-    Place { blocks: Vec<(Point, Voxel)> },
-    ResizeWand { slot: u32, id: u64, delta: i8 },
+    Grant(Grant),
+    Apply {
+        bounds: Bounds,
+        fill: Fill,
+    },
+    Place {
+        blocks: Vec<(Point, Voxel)>,
+    },
+    Transfer {
+        source: Vec<(Point, Voxel)>,
+        blocks: Vec<(Point, Voxel)>,
+    },
+    ResizeWand {
+        slot: u32,
+        id: u64,
+        delta: i8,
+    },
     Undo,
     Redo,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(crate = "mod_serde")]
+pub enum Grant {
+    Orb,
+    Wand {
+        wand: crate::wand::Wand,
+        material: String,
+    },
+    BuildList(Vec<String>),
 }
 
 #[derive(Serialize, Deserialize)]
@@ -148,6 +186,7 @@ pub const STATUS_ALLOWED: u8 = 1;
 pub const APPLIED: u8 = 3;
 pub const PLACED: u8 = 6;
 pub const WAND_RESIZED: u8 = 7;
+pub const GRANTED: u8 = 8;
 pub const DENIED: u8 = 4;
 pub const ERROR: u8 = 5;
 

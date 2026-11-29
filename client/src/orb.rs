@@ -1,3 +1,4 @@
+use crate::protocol::Grant;
 use mod_api::*;
 
 pub const NAME: &str = "Orb of Creation";
@@ -8,17 +9,12 @@ pub fn carrier(host: &dyn Host) -> Option<ItemKey> {
     host.item_key(&Identifier::parse("minecraft:echo_shard").ok()?)
 }
 
-fn is_orb(stack: ItemStackView<'_>, carrier: ItemKey) -> bool {
+fn is_orb(stack: &ItemStack, carrier: ItemKey) -> bool {
     stack.item() == carrier
-        && stack.project().is_some_and(|stack| {
-            let Some(data) = stack
-                .components()
-                .and_then(|c| c.as_nbt().get(&"minecraft:custom_data".into()))
-            else {
-                return false;
-            };
-            data.get(MARKER) == Some(&Tag::Byte(1))
-        })
+        && stack
+            .components()
+            .and_then(|c| c.as_nbt().get(&"minecraft:custom_data".into()))
+            .is_some_and(|data| data.get(MARKER) == Some(&Tag::Byte(1)))
 }
 
 pub fn held(host: &dyn ClientHost) -> bool {
@@ -28,58 +24,60 @@ pub fn held(host: &dyn ClientHost) -> bool {
     let Some(slot) = player.selected_slot(host) else {
         return false;
     };
-    player.with_inventory(host, |inventory| {
+    player.inventory_slots(host).is_some_and(|inventory| {
         inventory
-            .get(slot as u32)
-            .is_some_and(|stack| is_orb(stack, carrier))
-    }) == Some(true)
+            .iter()
+            .any(|(index, stack)| *index == slot as u32 && is_orb(stack, carrier))
+    })
 }
 
 fn find(host: &dyn Host, player: PlayerRef, carrier: ItemKey) -> Option<u32> {
-    player.with_inventory(host, |inventory| {
-        inventory
-            .iter()
-            .find_map(|(slot, stack)| is_orb(stack, carrier).then_some(slot))
-    })?
+    player
+        .inventory_slots(host)?
+        .into_iter()
+        .find_map(|(slot, stack)| is_orb(&stack, carrier).then_some(slot))
 }
 
-pub fn give_starter(host: &mut dyn ServerHost, player: PlayerRef) {
-    if let Some(carrier) = carrier(host)
-        && player.is_creative(host) == Some(true)
-        && find(host, player, carrier).is_none()
-        && let Ok(stack) = stack(carrier)
-    {
-        let _ = player.give_stack(host, stack);
-    }
-}
-
-pub fn give(host: &mut dyn ClientHost) -> Result<String, String> {
-    let player = host.local_player().ok_or("Player inventory unavailable")?;
-    let carrier = carrier(host).ok_or("Orb item unavailable")?;
+pub fn give(host: &mut dyn ServerHost, player: PlayerRef, grant: Grant) -> Result<String, String> {
     if player.is_creative(host) != Some(true) {
-        return Err(
-            "Switch to Creative to get the Orb. Use /sce guide to open your schematics.".into(),
-        );
+        return Err("Switch to Creative to get an SCE item".into());
     }
-    if let Some(slot) = find(host, player, carrier) {
-        if slot < 9 {
-            let _ = host.select_hotbar_slot(slot as u8);
+    let (item, label, select) = match grant {
+        Grant::Orb => {
+            let carrier = carrier(host).ok_or("Orb item unavailable")?;
+            if let Some(slot) = find(host, player, carrier) {
+                if slot < 9 {
+                    player.set_selected_slot(host, slot as usize);
+                }
+                return Ok(format!("{NAME} is already in your inventory"));
+            }
+            (stack(carrier)?, NAME.to_owned(), true)
         }
-        return Ok(format!("{NAME} is already in your inventory"));
+        Grant::Wand { wand, material } => {
+            let (stack, name) = crate::wand::stack(host, wand, &material)?;
+            (stack, name, true)
+        }
+        Grant::BuildList(rows) => (
+            crate::workflow::build_book(host, &rows)?,
+            "Build List book".into(),
+            false,
+        ),
+    };
+    let inventory = player
+        .inventory_slots(host)
+        .ok_or("Player inventory unavailable")?;
+    let selected = player.selected_slot(host).unwrap_or(0) as u32;
+    let slot = std::iter::once(selected)
+        .chain(0..36)
+        .find(|candidate| inventory.iter().all(|(slot, _)| slot != candidate))
+        .ok_or("Make space in your inventory for the SCE item")?;
+    player
+        .set_inventory_slot(host, slot, Some(item))
+        .map_err(|error| format!("Could not give the item: {error:?}"))?;
+    if select && slot < 9 {
+        player.set_selected_slot(host, slot as usize);
     }
-
-    let stack = stack(carrier)?;
-    if player
-        .give_creative(host, &stack)
-        .map_err(|error| format!("Could not give the Orb: {error:?}"))?
-        .is_some()
-    {
-        return Err("Make space in your inventory for the Orb".into());
-    }
-    if let Some(slot) = find(host, player, carrier).filter(|&slot| slot < 9) {
-        let _ = host.select_hotbar_slot(slot as u8);
-    }
-    Ok(format!("Added {NAME} to your inventory"))
+    Ok(format!("Added {label} to your inventory"))
 }
 
 fn stack(carrier: ItemKey) -> Result<ItemStack, String> {

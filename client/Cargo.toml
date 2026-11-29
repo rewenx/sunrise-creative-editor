@@ -1,11 +1,13 @@
 [package]
 name = "sunrise_creative_editor"
-version = "1.0.1"
+version = "1.1.1"
 edition = "2024"
 license = "MIT"
+exclude = ["/page.toml", "/page/"]
 
 [dependencies]
 sunrise-mod-api = { path = ".sunrise/sdk/api/crates/sunrise-mod-api" }
 mod_serde = { package = "serde", version = "1", features = ["derive"] }
 mod_json = { package = "serde_json", version = "1" }
 mod_flate = { package = "flate2", version = "1" }
+mod_png = { package = "png", version = "0.18.1" }

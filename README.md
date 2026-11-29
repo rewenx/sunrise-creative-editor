@@ -1,8 +1,16 @@
 # Sunrise Creative Editor
 
-Install the single **Sunrise Creative Editor** `.smod` in a Creative
-profile on Sunrise Dev `dev-2026-11-26-ba1f24e`. It includes the Orb
-and the integrated single-player editor.
+> **Versioning Note**
+>
+> SCE will stay on Sunrise Nightly `9425651` for the time being. It will
+> follow `stable` releases once they begin to appear. You are welcome to
+> port it to the version you are working on if you need its functionality
+> for your dev and design work!
+
+**Sunrise Creative Editor (SCE)** adds world editing, schematics, and reusable
+building wands to Sunrise Creative mode. The **Orb of Creation** is the item
+you hold to select block regions and open the in-game editor. Install the
+single `.smod` in a Creative profile to use the single-player editor.
 
 ## The Orb
 
@@ -55,21 +63,60 @@ Select a row or column of at least two blocks and run
 `/sce gradient add <name>` to save a preset. Use
 `/sce gradient remove <name>` to remove it.
 
+## New in 1.1.1
+
+- In **Clipboard**, use **Cut** to put the selection on the clipboard and clear
+  the source. **Move** starts a placement preview and clears the source on
+  Apply. Both are undoable. Cut, Move, and Stack use the Copy options.
+- **Stack** repeats an area edge to edge. Choose the number of additional
+  copies and a direction, then check the preview before applying.
+- **Make Wand** in the Paste column saves the current clipboard to a reusable
+  wand. Its build stays in the profile's schematics library. Right-click to
+  preview and right-click again to place. Clipboard wands keep the saved size.
+- In **Replacing**, **Match exact states** shows individual block variants.
+  **Exposed surfaces** only matches blocks with air touching a face. In
+  **Fill With**, **Weighted mix** accepts up to six blocks with relative weights.
+- Hold **G** while holding the Orb. Aim the cursor at Cut, Copy, Stack, or Paste
+  and release G to choose. Releasing in the center closes the menu. Double-tap
+  **/** to start a command with `/sce ` in the chat box.
+- **Command and hotkey parity** lets you run editing actions from the Orb, a
+  `/sce` command, or a shortcut. Find and rebind shortcuts under **Hotkeys**.
+  Start with `/sce cut` (Cmd/Ctrl+X), `/sce move` (Cmd/Ctrl+Shift+M), or
+  `/sce stack 3 up` (Cmd/Ctrl+Shift+S opens Stack options). Try
+  `/sce wand clipboard`, `/sce filter states`, `/sce filter exposed`, and
+  `/sce mix 70%stone,30%andesite`. Use `/sce apply` to run Fill and `/sce place`
+  to confirm a placement. Right-click the Orb during a preview to open placement
+  controls such as rotation, mirroring, and nudging.
+
+## Background
+
+I originally made SCE for myself while I was developing another mod. It grew
+larger and more complex, so I decided to release it as a standalone mod itself.
+It was obviously inspired by other creative editing tools like WorldEdit,
+Axiom, and Litematica. The features I included in SCE are biased by the
+functions I personally used most in those mods, so it may be missing ones you
+liked. Feel free to [make an issue](https://github.com/rewenx/sunrise-creative-editor/issues/new)
+with suggestions on what should be added.
+
 ## Compatibility
 
 SCE reads and writes Sponge v3 schematics and reads Litematica versions
 5–7. It writes Litematica v7. Files preserve basic sign text, dye, glow,
 and banner patterns. Other block entities, entities, and biomes are omitted.
 Players can open the existing schematic guide with `/sce guide`.
+Older schematics import when their block states still exist in Minecraft
+26.3. Older sign or banner formats may lose unsupported details. Placement
+previews on this Nightly show translucent shapes tinted by block color.
 
 For authorized multiplayer editing, install the same SCE package on the
 server. The owner must opt in by writing `true` to the world's
 `sunrise-mod-data/sce-orb/allow-remote.txt`. Remote editors need OP level 2.
 World placement requires Creative mode or operator permissions.
 
-Version 1.0.1 targets [Sunrise Dev `dev-2026-11-26-ba1f24e`](https://github.com/sunrise-org/sunrise/releases/tag/dev-2026-11-26-ba1f24e) and the
-[matching SDK](https://github.com/sunrise-org/sunrise/releases/tag/sdk-ba1f24e4ad41246b558230aa665539dc768b1287). Run `scripts/build-packages.sh` to build the standalone archive under
-`client/target/sunrise-mod/`.
+Version 1.1.1 targets Sunrise Nightly from November 20, 2026 (`9425651`), for
+Minecraft 26.3. Run `scripts/build-packages.sh` with the matching SDK to build
+the standalone archive under `client/target/sunrise-mod/`.
+[Sunrise build source](https://github.com/sunrise-org/sunrise/commit/94256510f74e6843754e0a93fd9e4da7e45b1056) · [Matching SDK](https://github.com/sunrise-org/sunrise/releases/tag/sdk-94256510f74e6843754e0a93fd9e4da7e45b1056)
 
 The SCE source, Orb and wand sprites, and mod icon use the [MIT License](LICENSE).
 See [LICENSING.md](LICENSING.md) for their provenance.

@@ -1,7 +1,7 @@
 use crate::decoration;
 use crate::edit::{AIR, block, is_air};
 use crate::protocol::{Bounds, Point, Voxel};
-use mod_api::{Compound, Host, NbtDataType, Tag};
+use mod_api::{Compound, Host, Tag};
 use mod_flate::{Compression, read::GzDecoder, write::GzEncoder};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{File, OpenOptions};
@@ -440,29 +440,24 @@ fn state_tag(name: &str) -> Tag {
 }
 
 fn upgrade_state(host: &dyn Host, state: &Tag, version: i32) -> Result<String, String> {
-    let Tag::Compound(map) = state else {
+    if !matches!(state, Tag::Compound(_)) {
         return Err("Invalid block palette entry".into());
-    };
+    }
     if version > CURRENT_DATA {
         return Err("Schematic was saved in a newer Minecraft version".into());
     }
-    if version != CURRENT_DATA {
-        let fixed = host
-            .upgrade_nbt(NbtDataType::BlockState, version, map.clone())
-            .map_err(|e| format!("Block-state upgrade failed: {e:?}"))?;
-        return describe_state(&Tag::Compound(fixed)).ok_or("Missing upgraded block name".into());
+    let name = describe_state(state).ok_or("Missing block name")?;
+    if version == CURRENT_DATA {
+        return Ok(name);
     }
-    describe_state(state).ok_or("Missing block name".into())
+    host.block_state_id(&name)
+        .and_then(|state| host.block_state_string(state))
+        .ok_or_else(|| {
+            format!("Older schematic uses a block state unavailable in this Nightly: {name}")
+        })
 }
 
-fn store_decoration(
-    file: &mut Schematic,
-    p: Point,
-    host: &dyn Host,
-    entity: &Tag,
-    version: i32,
-    sponge: bool,
-) {
+fn store_decoration(file: &mut Schematic, p: Point, entity: &Tag, sponge: bool) {
     let Some(cell) = file.cells.get_mut(&p) else {
         return;
     };
@@ -471,7 +466,7 @@ fn store_decoration(
         file.omitted += 1;
         return;
     }
-    let (Some(kind), Some(Tag::Compound(raw))) = (if sponge {
+    let (Some(_), Some(Tag::Compound(raw))) = (if sponge {
         (string(entity.get("Id")), entity.get("Data"))
     } else {
         (string(entity.get("id")), Some(entity))
@@ -479,19 +474,7 @@ fn store_decoration(
         file.omitted += 1;
         return;
     };
-    let mut raw = raw.clone();
-    raw.insert("id".into(), Tag::String(kind.as_str().into()));
-    let data = if version == CURRENT_DATA {
-        Some(raw)
-    } else {
-        host.upgrade_nbt(NbtDataType::BlockEntity, version, raw)
-            .ok()
-    };
-    let Some(data) = data else {
-        file.omitted += 1;
-        return;
-    };
-    cell.decoration = decoration::encode(id, &data);
+    cell.decoration = decoration::encode(id, raw);
 }
 
 fn load_sponge(root: &Tag, host: &dyn Host) -> Result<Schematic, String> {
@@ -557,7 +540,7 @@ fn load_sponge(root: &Tag, host: &dyn Host) -> Result<Schematic, String> {
     if let Some(Tag::List(entities)) = blocks.get("BlockEntities") {
         for e in entities {
             if let Some(p) = e.get("Pos").and_then(vec3).and_then(|p| add(offset, p)) {
-                store_decoration(&mut file, p, host, e, version, true);
+                store_decoration(&mut file, p, e, true);
             }
         }
     }
@@ -650,7 +633,7 @@ fn load_litematica(root: &Tag, host: &dyn Host) -> Result<Schematic, String> {
                     .or_else(|| e.get("pos").and_then(vec3))
                     .and_then(|p| add(min, p))
                 {
-                    store_decoration(&mut part, p, host, e, version, false);
+                    store_decoration(&mut part, p, e, false);
                 }
             }
         }

@@ -49,7 +49,6 @@ struct Ghost {
     expected: Option<BlockState>,
     color: u32,
     shapes: Arc<[[f64; 6]]>,
-    model: Option<ModelRef>,
     status: Status,
     data: Option<Vec<u8>>,
     state_name: String,
@@ -124,7 +123,7 @@ impl Guide {
         }
         let mut palettes = HashMap::new();
         for (point, voxel) in cells {
-            let (expected, color, shapes, model) =
+            let (expected, color, shapes) =
                 palettes.entry(voxel.state.clone()).or_insert_with(|| {
                     let state = h.block_state_id(&voxel.state);
                     let color = state
@@ -137,14 +136,13 @@ impl Guide {
                             0x73000000 | u32::from(r) << 16 | u32::from(g) << 8 | u32::from(b)
                         });
                     let shape = state
-                        .and_then(|s| s.outline(&h.block_states()))
+                        .and_then(|s| h.state_outline(s))
                         .filter(|shape| !shape.is_empty())
                         .map_or_else(
                             || vec![[0.02, 0.02, 0.02, 0.98, 0.98, 0.98]],
                             |shapes| shapes.to_vec(),
                         );
-                    let model = state.and_then(|id| h.render_assets().block_state_model(id).ok());
-                    (state, color, Arc::<[[f64; 6]]>::from(shape), model)
+                    (state, color, Arc::<[[f64; 6]]>::from(shape))
                 });
             let erase = preview_air && edit::is_air(&voxel.state);
             let material = if !erase
@@ -175,7 +173,6 @@ impl Guide {
                 expected: *expected,
                 color: *color,
                 shapes: Arc::clone(shapes),
-                model: *model,
                 status,
                 data: voxel.decoration,
                 state_name: voxel.state,
@@ -232,7 +229,12 @@ impl Guide {
                 (Some(expected), true) => match level.block_state(h, cell.point) {
                     None => Status::Unverified,
                     Some(found) if found == expected => Status::Match,
-                    Some(found) if h.block_states().is_air(found) == Some(true) => Status::Missing,
+                    Some(found)
+                        if h.block_state_string(found)
+                            .is_some_and(|name| edit::is_air(&name)) =>
+                    {
+                        Status::Missing
+                    }
                     Some(found) if found.block() == expected.block() => Status::State,
                     _ => Status::Block,
                 },
@@ -307,7 +309,6 @@ impl Guide {
         let mut quads = Vec::new();
         let mut lines = Vec::new();
         let mut rendered = 0;
-        let mut models: HashMap<ModelRef, Vec<ModelInstance>> = HashMap::new();
         for dx in -13..=13 {
             for dz in -13..=13 {
                 let Some(bucket) = self.buckets.get(&(cx + dx, cz + dz)) else {
@@ -348,23 +349,11 @@ impl Guide {
                         Status::Unverified => (0x435680a0, None),
                         _ => (cell.color, None),
                     };
-                    if let Some(model) = cell.model {
-                        let tint = if cell.status == Status::Unverified {
-                            0x48ffffff
-                        } else {
-                            0x73ffffff
-                        };
-                        models
-                            .entry(model)
-                            .or_default()
-                            .push(ModelInstance::at(p, u32::MAX).with_color(tint));
-                    } else {
-                        for shape in cell.shapes.iter().take(8) {
-                            // Inset slightly to avoid coplanar seams against the live terrain.
-                            let low = std::array::from_fn(|i| p[i] + shape[i] + 0.004);
-                            let high = std::array::from_fn(|i| p[i] + shape[i + 3] - 0.004);
-                            box_quads(low, high, fill, &mut quads);
-                        }
+                    for shape in cell.shapes.iter().take(8) {
+                        // Inset slightly to avoid coplanar seams against the live terrain.
+                        let low = std::array::from_fn(|i| p[i] + shape[i] + 0.004);
+                        let high = std::array::from_fn(|i| p[i] + shape[i + 3] - 0.004);
+                        box_quads(low, high, fill, &mut quads);
                     }
                     if let Some(edge) = edge
                         && lines.len() < 12_000
@@ -379,9 +368,6 @@ impl Guide {
                     }
                 }
             }
-        }
-        for (model, instances) in models {
-            let _ = draw.draw_model_instances(model, &instances);
         }
         let _ = draw.quads(&quads);
         let _ = draw.lines(&lines);

@@ -12,10 +12,12 @@ mod schematic;
 mod selection_drag;
 mod server;
 mod settings;
+mod shortcuts;
 mod ui;
 mod wand;
 mod workflow;
 
+use mod_api::text::TextContent;
 use mod_api::*;
 use primitives::Primitive;
 use protocol::*;
@@ -47,6 +49,7 @@ enum Mode {
     #[default]
     Solid,
     Gradient,
+    Mix,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +59,9 @@ enum Field {
     Size(usize),
     AllSizes,
     Color(usize),
+    MixBlock(usize),
+    MixWeight(usize),
+    StackCount,
 }
 
 #[derive(Clone)]
@@ -66,6 +72,7 @@ enum Control {
     ModePicker,
     Mode(Mode),
     ChooseBlock(String),
+    ChooseMixBlock(usize, String),
     ChooseProperty(String, String),
     PreserveStates,
     ToggleFilter(String),
@@ -92,6 +99,17 @@ enum Control {
     Undo,
     Redo,
     Copy,
+    Cut,
+    Move,
+    Stack,
+    StackPreview,
+    StackDirection,
+    ClipboardWand,
+    ExactStates,
+    ExposedOnly,
+    AddMixBlock,
+    RemoveMixBlock(usize),
+    PlacementCommand(shortcuts::PlacementCommand),
     CopyAir,
     CopyDirt,
     CopyWater,
@@ -129,6 +147,17 @@ struct State {
     permitted: bool,
     status_at: Option<Instant>,
     pending: Option<(u64, Instant, bool)>,
+    pending_cut: Option<Schematic>,
+    pending_wand_file: Option<PathBuf>,
+    move_source: Option<Vec<(Point, Voxel)>>,
+    stack_count: usize,
+    stack_direction: usize,
+    exact_states: bool,
+    exposed_only: bool,
+    mix: Vec<(String, u16)>,
+    radial: Option<shortcuts::Radial>,
+    slash_tap: Option<Instant>,
+    slash_prefill: bool,
     command_running: bool,
     chat_reply: Option<u64>,
     serial: u64,
@@ -222,6 +251,128 @@ const KEYS: &[(&str, &str, &str, u32)] = &[
     ("clear_selection", "Clear selection", "key.mouse.right", 1),
     ("rotate_x", "Rotate around X", "key.keyboard.r", 1),
     ("rotate_z", "Rotate around Z", "key.keyboard.r", 4),
+    ("cut", "Cut selection", "key.keyboard.x", 2),
+    ("move", "Move selection", "key.keyboard.m", 3),
+    ("stack", "Stack selection", "key.keyboard.s", 3),
+    ("radial", "Hold for radial menu", "key.keyboard.g", 0),
+    ("paste_a", "Paste on A", "key.keyboard.unknown", 0),
+    ("paste_b", "Paste on B", "key.keyboard.unknown", 0),
+    ("save", "Save selection", "key.keyboard.unknown", 0),
+    ("load", "Copy from file", "key.keyboard.unknown", 0),
+    (
+        "buildlist",
+        "Generate build list",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "clipboard_wand",
+        "Make clipboard wand",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "primitive_wand",
+        "Make primitive wand",
+        "key.keyboard.unknown",
+        0,
+    ),
+    ("shape", "Preview primitive", "key.keyboard.unknown", 0),
+    (
+        "shape_a",
+        "Preview primitive on A",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "shape_b",
+        "Preview primitive on B",
+        "key.keyboard.unknown",
+        0,
+    ),
+    ("apply", "Apply fill", "key.keyboard.unknown", 0),
+    (
+        "exact_states",
+        "Toggle exact state filter",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "exposed_only",
+        "Toggle exposed surfaces",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "replace_air",
+        "Toggle Replace Air",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "select_all",
+        "Select all replacement blocks",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "select_none",
+        "Select no replacement blocks",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "select_invert",
+        "Invert replacement filters",
+        "key.keyboard.unknown",
+        0,
+    ),
+    ("copy_air", "Toggle Copy Air", "key.keyboard.unknown", 0),
+    ("copy_dirt", "Toggle Copy Dirt", "key.keyboard.unknown", 0),
+    ("copy_water", "Toggle Copy Water", "key.keyboard.unknown", 0),
+    (
+        "select_pasted",
+        "Toggle selection after paste",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "preserve",
+        "Toggle Preserve existing",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "hollow",
+        "Toggle hollow primitive",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "nightvision",
+        "Toggle Nightvision",
+        "key.keyboard.unknown",
+        0,
+    ),
+    (
+        "placement_options",
+        "Placement controls",
+        "key.mouse.right",
+        0,
+    ),
+    ("nudge_up", "Nudge up", "key.keyboard.unknown", 0),
+    ("nudge_down", "Nudge down", "key.keyboard.unknown", 0),
+    ("fill_tab", "Open Fill", "key.keyboard.unknown", 0),
+    ("clipboard_tab", "Open Clipboard", "key.keyboard.unknown", 0),
+    (
+        "primitives_tab",
+        "Open Primitives",
+        "key.keyboard.unknown",
+        0,
+    ),
+    ("view_tab", "Open View Settings", "key.keyboard.unknown", 0),
+    ("hotkeys_tab", "Open Hotkeys", "key.keyboard.unknown", 0),
+    ("mix", "Configure a weighted mix", "key.keyboard.unknown", 0),
 ];
 
 #[mod_api::sunrise_mod]
@@ -242,16 +393,12 @@ impl Hooks for Editor {
         self.server.server_tick(h, event);
     }
 
-    fn server_about_to_start(&self, h: &mut dyn ServerHost, event: &mut ServerAboutToStartEvent) {
-        self.server.server_about_to_start(h, event.dedicated);
+    fn server_about_to_start(&self, _: &mut dyn ServerHost, event: &mut ServerAboutToStartEvent) {
+        self.server.server_about_to_start(event.dedicated);
     }
 
-    fn level_save(&self, h: &mut dyn ServerHost, event: &mut LevelSaveEvent<'_>) {
-        self.server.level_save(h, event.dimension);
-    }
-
-    fn server_starting(&self, _: &mut dyn ServerHost, _: &mut ServerStartingEvent) {
-        self.server.server_starting();
+    fn server_started(&self, h: &mut dyn ServerHost, _: &mut ServerStartedEvent) {
+        self.server.server_started(h);
     }
 
     fn player_logged_out(&self, h: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
@@ -269,6 +416,10 @@ impl Hooks for Editor {
         s.dimension.clear();
         s.status_at = None;
         s.pending = None;
+        s.pending_cut = None;
+        s.pending_wand_file = None;
+        s.radial = None;
+        s.slash_tap = None;
         s.permitted = false;
         s.status.clear();
         s.anchor = None;
@@ -299,7 +450,7 @@ impl Hooks for Editor {
 
     fn client_resources_reloaded(
         &self,
-        _: &dyn ClientReloadHost,
+        _: &mut dyn ClientHost,
         _: &mut ClientResourcesReloadedEvent,
     ) {
         self.state.lock().unwrap().assets_dirty = true;
@@ -312,6 +463,7 @@ impl Hooks for Editor {
         let Some(level) = player.level(h) else {
             return;
         };
+        self.server.capture_local_owner(h, player);
         let mut s = self.state.lock().unwrap();
         if s.dimension != level.dimension_id() {
             s.dimension = level.dimension_id().to_owned();
@@ -324,13 +476,11 @@ impl Hooks for Editor {
             s.drag = None;
             s.pasted_bounds = None;
             s.pending = None;
+            s.pending_cut = None;
+            s.pending_wand_file = None;
         }
         if s.registry.is_empty() {
-            s.registry = h
-                .block_keys()
-                .into_iter()
-                .filter_map(|k| k.id(h).map(str::to_owned))
-                .collect();
+            s.registry = h.block_keys().into_iter().map(|k| k.id(h)).collect();
             s.registry.sort();
             s.primitive_blocks = s
                 .registry
@@ -344,6 +494,7 @@ impl Hooks for Editor {
             s.settings = settings::Settings::load(h);
             native_controls::set_nightvision(s.settings.nightvision);
             s.primitive_size = [9; 3];
+            s.stack_count = 3;
             s.primitive_sizes_linked = true;
             let path = preset_path(h);
             if let Ok(data) = read_limit(&path, 256_000) {
@@ -382,6 +533,8 @@ impl Hooks for Editor {
         s.guide.tick(h, level);
         let screen = h.observed_screen_id();
         let queued = s.queued.take();
+        let prefill = std::mem::take(&mut s.slash_prefill)
+            && screen.as_ref().is_none_or(|screen| screen.id == "chat");
         let mut open = screen.is_none() && std::mem::take(&mut s.open_pending);
         if screen.is_none() {
             for (key, modifiers) in native_controls::take_placement_keys() {
@@ -395,16 +548,15 @@ impl Hooks for Editor {
                 }
             }
             for (i, (key, _, _, _)) in KEYS.iter().enumerate() {
-                let Ok(mapping) = h.mod_key_mapping(CLIENT_ID, key) else {
+                let Some((binding, mods)) = h.mod_key(CLIENT_ID, key) else {
                     continue;
                 };
-                let binding = mapping.binding(h);
-                if binding.is_ok_and(|(binding, _)| binding.starts_with("key.mouse.")) {
+                if binding.starts_with("key.mouse.") {
                     continue;
                 }
-                let mac = binding.is_ok_and(|(_, mods)| mac_command(i, mods.bits));
-                let clicked = mapping.consume_click(h).unwrap_or_default();
-                if clicked && !mac && !s.placing() {
+                let mac = mac_command(i, mods.bits);
+                let clicked = h.consume_click(CLIENT_ID, key);
+                if clicked && !mac && !s.placing() && *key != "radial" {
                     open |= s.hotkey(h, i, holding_orb);
                 }
             }
@@ -414,6 +566,12 @@ impl Hooks for Editor {
         }
         let close = std::mem::take(&mut s.close_pending);
         drop(s);
+        if prefill {
+            if screen.is_some() {
+                h.close_screen();
+            }
+            let _ = h.open_chat("/sce ");
+        }
         if close {
             h.mod_screen_close(CLIENT_ID);
         }
@@ -472,18 +630,10 @@ impl Hooks for Editor {
         if !orb::held(h) || self.state.lock().unwrap().placement.is_some() {
             return Flow::Continue;
         }
-        let Ok(vanilla) = h.vanilla_key_mapping(e.mapping) else {
-            return Flow::Continue;
-        };
-        let Ok(vanilla) = vanilla.binding(h) else {
-            return Flow::Continue;
-        };
         if KEYS.iter().any(|(id, _, _, _)| {
             orb_key(id)
-                && h.mod_key_mapping(CLIENT_ID, id)
-                    .ok()
-                    .and_then(|m| m.binding(h).ok())
-                    .is_some_and(|(key, _)| key == vanilla)
+                && h.mod_key(CLIENT_ID, id)
+                    .is_some_and(|(key, _)| vanilla_binding(h, e.mapping, &key))
         }) {
             Flow::Cancel
         } else {
@@ -492,7 +642,7 @@ impl Hooks for Editor {
     }
 
     fn screen_render_post(&self, h: &dyn ClientHost, e: &mut ScreenRenderPostEvent<'_>) {
-        if e.screen.mod_screen == Some(CLIENT_ID) {
+        if h.mod_screen() == Some(CLIENT_ID) && e.screen.id == "mod" {
             ui::draw(h, &mut self.state.lock().unwrap(), e.draw, e.screen.mouse);
         }
     }
@@ -519,13 +669,16 @@ impl Hooks for Editor {
 
     fn screen_mouse_button_pressed_pre(
         &self,
-        _: &dyn ClientHost,
+        h: &dyn ClientHost,
         e: &mut ScreenMouseButtonPressedPreEvent<'_>,
     ) -> Flow {
-        if e.screen.mod_screen != Some(CLIENT_ID) {
+        if h.mod_screen() != Some(CLIENT_ID) || e.screen.id != "mod" {
             return Flow::Continue;
         }
         let mut s = self.state.lock().unwrap();
+        if s.radial.is_some() {
+            return Flow::Cancel;
+        }
         if let Some(i) = s.key_capture.take() {
             if let Some(key) = mouse_key(e.button) {
                 s.queued = Some(Control::Rebind(i, key.into(), e.modifiers));
@@ -562,10 +715,10 @@ impl Hooks for Editor {
 
     fn screen_mouse_dragged_pre(
         &self,
-        _: &dyn ClientHost,
+        h: &dyn ClientHost,
         e: &mut ScreenMouseDraggedPreEvent<'_>,
     ) -> Flow {
-        if e.screen.mod_screen != Some(CLIENT_ID) || e.button != 0 {
+        if h.mod_screen() != Some(CLIENT_ID) || e.screen.id != "mod" || e.button != 0 {
             return Flow::Continue;
         }
         let mut s = self.state.lock().unwrap();
@@ -588,10 +741,10 @@ impl Hooks for Editor {
 
     fn screen_mouse_button_released_pre(
         &self,
-        _: &dyn ClientHost,
+        h: &dyn ClientHost,
         e: &mut ScreenMouseButtonReleasedPreEvent<'_>,
     ) -> Flow {
-        if e.screen.mod_screen == Some(CLIENT_ID) && e.button == 0 {
+        if h.mod_screen() == Some(CLIENT_ID) && e.screen.id == "mod" && e.button == 0 {
             let mut s = self.state.lock().unwrap();
             s.slider_drag = false;
             s.scrollbar_drag = None;
@@ -601,13 +754,21 @@ impl Hooks for Editor {
 
     fn screen_key_pressed_pre(
         &self,
-        _: &dyn ClientHost,
+        h: &dyn ClientHost,
         e: &mut ScreenKeyPressedPreEvent<'_>,
     ) -> Flow {
-        if e.screen.mod_screen != Some(CLIENT_ID) {
+        if h.mod_screen() != Some(CLIENT_ID) || e.screen.id != "mod" {
             return Flow::Continue;
         }
         let mut s = self.state.lock().unwrap();
+        if s.radial.is_some() {
+            if e.key == "key.keyboard.escape" {
+                s.radial = None;
+                s.open_pending = false;
+                s.close_pending = true;
+            }
+            return Flow::Cancel;
+        }
         if let Some(i) = s.key_capture {
             if [".shift", ".control", ".alt", ".win"]
                 .iter()
@@ -619,6 +780,10 @@ impl Hooks for Editor {
             if e.key != "key.keyboard.escape" {
                 s.queued = Some(Control::Rebind(i, e.key.into(), e.modifiers));
             }
+            return Flow::Cancel;
+        }
+        if e.key == "key.keyboard.enter" && s.dialog == Some(Dialog::Placement) {
+            s.queued = shortcuts::control("place");
             return Flow::Cancel;
         }
         if e.key == "key.keyboard.escape" && s.dialog.is_some() {
@@ -646,6 +811,15 @@ impl Hooks for Editor {
             }
             return Flow::Cancel;
         }
+        if let Some(i) = find_binding(h, e.key, e.modifiers, s.placing())
+            && (s.pick.is_none() || e.modifiers & 10 != 0)
+            && let Some(action) = shortcuts::control(KEYS[i].0)
+            && !matches!(action, Control::OpenDialog(Dialog::Placement))
+            && (s.dialog.is_none() || s.dialog == Some(Dialog::Placement))
+        {
+            s.queued = Some(action);
+            return Flow::Cancel;
+        }
         if s.pick.is_some() {
             match e.key {
                 "key.keyboard.backspace" => {
@@ -659,17 +833,24 @@ impl Hooks for Editor {
                 "key.keyboard.enter" | "key.keyboard.keypad.enter" => {
                     s.queued = Some(Control::SubmitField)
                 }
-                "key.keyboard.up" if s.pick == Some(Field::Block) => {
+                "key.keyboard.up" if matches!(s.pick, Some(Field::Block | Field::MixBlock(_))) => {
                     let index = s.suggest.saturating_sub(1);
                     s.highlight_suggestion(index);
                 }
-                "key.keyboard.down" if s.pick == Some(Field::Block) => {
+                "key.keyboard.down"
+                    if matches!(s.pick, Some(Field::Block | Field::MixBlock(_))) =>
+                {
                     let index = (s.suggest + 1).min(s.suggestions().len().saturating_sub(1));
                     s.highlight_suggestion(index);
                 }
-                "key.keyboard.tab" if s.pick == Some(Field::Block) => {
+                "key.keyboard.tab" if matches!(s.pick, Some(Field::Block | Field::MixBlock(_))) => {
                     if let Some(block) = s.suggestions().get(s.suggest) {
-                        s.queued = Some(Control::ChooseBlock((*block).into()));
+                        s.queued = Some(match s.pick {
+                            Some(Field::MixBlock(index)) => {
+                                Control::ChooseMixBlock(index, (*block).into())
+                            }
+                            _ => Control::ChooseBlock((*block).into()),
+                        });
                     }
                 }
                 "key.keyboard.escape" => {
@@ -686,14 +867,23 @@ impl Hooks for Editor {
 
     fn screen_char_typed_pre(
         &self,
-        _: &dyn ClientHost,
+        h: &dyn ClientHost,
         e: &mut ScreenCharTypedPreEvent<'_>,
     ) -> Flow {
-        if e.screen.mod_screen != Some(CLIENT_ID) {
+        if h.mod_screen() != Some(CLIENT_ID) || e.screen.id != "mod" {
+            if e.screen.id == "chat" && e.c != '/' {
+                self.state.lock().unwrap().slash_tap = None;
+            }
             return Flow::Continue;
         }
         let mut s = self.state.lock().unwrap();
-        let sizing = matches!(s.pick, Some(Field::Size(_) | Field::AllSizes));
+        if s.radial.is_some() {
+            return Flow::Cancel;
+        }
+        let sizing = matches!(
+            s.pick,
+            Some(Field::Size(_) | Field::AllSizes | Field::StackCount | Field::MixWeight(_))
+        );
         if s.pick.is_some()
             && s.input.len() < if sizing { 5 } else { 512 }
             && !e.c.is_control()
@@ -709,18 +899,88 @@ impl Hooks for Editor {
         Flow::Cancel
     }
 
+    fn screen_key_released_pre(
+        &self,
+        h: &dyn ClientHost,
+        e: &mut ScreenKeyReleasedPreEvent<'_>,
+    ) -> Flow {
+        if h.mod_screen() != Some(CLIENT_ID) || e.screen.id != "mod" {
+            return Flow::Continue;
+        }
+        let mut state = self.state.lock().unwrap();
+        if let Some(radial) = state.radial.as_mut() {
+            if radial.key == e.key {
+                radial.mouse = Some(e.screen.mouse);
+                state.finish_radial();
+            }
+            return Flow::Cancel;
+        }
+        Flow::Continue
+    }
+
     fn input_key(&self, h: &mut dyn ClientHost, e: &mut InputKeyEvent<'_>) {
-        if !cfg!(target_os = "macos")
-            || e.action != KeyAction::Press
-            || e.modifiers & 15 != 8
-            || h.observed_screen_id().is_some()
+        let screen = h.observed_screen_id();
+        let holding_orb = orb::held(h);
+        let mut state = self.state.lock().unwrap();
+        let radial_open = h.mod_screen() == Some(CLIENT_ID);
+        if e.action == KeyAction::Release
+            && (screen.is_none() || radial_open)
+            && let Some(radial) = state.radial.as_mut().filter(|radial| radial.key == e.key)
         {
+            if radial_open {
+                radial.mouse = Some(h.cursor());
+            }
+            state.finish_radial();
+            return;
+        }
+        if e.action != KeyAction::Press {
+            return;
+        }
+        if screen.as_ref().is_none_or(|screen| screen.id == "chat")
+            && e.modifiers & 15 == 0
+            && (e.key == "key.keyboard.slash" || e.layout_key == Some("key.keyboard.slash"))
+            && command_allowed(h)
+        {
+            // InputKey runs after vanilla handles the key, including opening chat.
+            if state
+                .slash_tap
+                .take()
+                .is_some_and(|time| time.elapsed() <= Duration::from_millis(450))
+            {
+                state.slash_prefill = true;
+            } else {
+                state.slash_tap = Some(Instant::now());
+            }
+        } else {
+            state.slash_tap = None;
+        }
+        if screen.is_some() {
+            return;
+        }
+        if state.placing() {
+            if e.key == "key.keyboard.escape" {
+                state.end_placement();
+            } else if let Some(i) = find_binding(h, e.key, e.modifiers, true) {
+                state.hotkey(h, i, holding_orb);
+            }
             return;
         }
         if let Some(i) = find_binding(h, e.key, e.modifiers, false) {
-            if mac_command(i, 2) {
-                let holding_orb = orb::held(h);
-                self.state.lock().unwrap().hotkey(h, i, holding_orb);
+            let id = KEYS[i].0;
+            if id == "radial" && holding_orb && !state.placing() {
+                state.dialog = None;
+                state.pick = None;
+                state.radial = Some(shortcuts::Radial {
+                    key: e.key.to_owned(),
+                    origin: Some(h.cursor()),
+                    mouse: None,
+                });
+                state.open_pending = true;
+            } else if cfg!(target_os = "macos") && e.modifiers & 8 != 0 {
+                let bits = (e.modifiers & 7) | 2;
+                if mac_command(i, bits) {
+                    state.hotkey(h, i, holding_orb);
+                }
             }
         }
     }
@@ -738,10 +998,10 @@ impl Hooks for Editor {
 
     fn screen_mouse_scrolled_pre(
         &self,
-        _: &dyn ClientHost,
+        h: &dyn ClientHost,
         e: &mut ScreenMouseScrolledPreEvent<'_>,
     ) -> Flow {
-        if e.screen.mod_screen != Some(CLIENT_ID) {
+        if h.mod_screen() != Some(CLIENT_ID) || e.screen.id != "mod" {
             return Flow::Continue;
         }
         let mut s = self.state.lock().unwrap();
@@ -765,7 +1025,7 @@ impl Hooks for Editor {
                 change(&mut s.replace_row);
                 s.replace_row = s
                     .replace_row
-                    .min(previews::grid_max(s.selection.blocks.len()));
+                    .min(previews::grid_max(s.replacing_blocks().len()));
             } else if s.pick == Some(Field::Block) {
                 let mut row = s.suggestion_row;
                 change(&mut row);
@@ -787,50 +1047,45 @@ impl Hooks for Editor {
         h: &mut dyn ClientHost,
         e: &mut RegisterClientCommandsEvent<'_>,
     ) {
-        for command in [
-            "sce remote",
-            "sce r",
-            "sce guide",
-            "sce gradient add <name:text>",
-            "sce gradient remove <name:text>",
-            "sce pos1",
-            "sce pos2",
-            "sce pos1 <where:block_pos>",
-            "sce pos2 <where:block_pos>",
-            "sce set <block:word>",
-            "sce replace <from:word> <to:word>",
-            "sce copy",
-            "sce paste",
-            "sce apply",
-            "sce undo",
-            "sce redo",
-            "sce hotkeys",
-            "sce bind <action:word> <key:text>",
-        ] {
-            let local = matches!(command, "sce remote" | "sce r" | "sce guide")
-                || command.starts_with("sce gradient ");
-            if !local && !command_allowed(h) {
-                continue;
+        let can_edit = command_allowed(h);
+        for path in shortcuts::COMMANDS {
+            if can_edit || shortcuts::local_command(path) {
+                e.commands.push(Command::new(&format!("sce {path}")));
             }
-            let editor = self.clone();
-            e.commands
-                .push(Command::new(command).executes_client(move |h, invocation| {
-                    if !local && !command_allowed(h) {
-                        return Some(0);
-                    }
-                    editor.state.lock().unwrap().command(h, invocation);
-                    Some(1)
-                }));
         }
+    }
+
+    fn command(&self, h: &mut dyn ClientHost, e: &mut CommandEvent<'_>) -> Flow {
+        let (prefix, path) = e
+            .command
+            .split_once(char::is_whitespace)
+            .unwrap_or((e.command, ""));
+        if prefix != "sce" {
+            return Flow::Continue;
+        }
+        let path = path.trim_start();
+        if shortcuts::local_command(path) || command_allowed(h) {
+            if let Some(invocation) = shortcuts::Invocation::parse(path) {
+                self.state.lock().unwrap().command(h, &invocation);
+            } else {
+                let _ = h.chat_line(Text::literal("SCE · Unknown command or arguments"));
+            }
+        } else {
+            let _ = h.chat_line(Text::literal("SCE · Requires Creative mode or OP"));
+        }
+        Flow::Cancel
     }
 }
 
 pub fn mac_command(index: usize, bits: u32) -> bool {
     cfg!(target_os = "macos")
-        && KEYS
-            .get(index)
-            .is_some_and(|entry| matches!(entry.0, "undo" | "redo" | "copy" | "paste" | "place"))
-        && bits == 2
+        && bits & 2 != 0
+        && KEYS.get(index).is_some_and(|entry| {
+            matches!(
+                entry.0,
+                "undo" | "redo" | "copy" | "cut" | "paste" | "place" | "move" | "stack"
+            )
+        })
 }
 
 fn is_placement_key(id: &str) -> bool {
@@ -845,11 +1100,15 @@ fn is_placement_key(id: &str) -> bool {
             | "mirror"
             | "invert"
             | "cancel_placement"
+            | "placement_options"
     ) || id.starts_with("nudge_")
 }
 
 fn orb_key(id: &str) -> bool {
-    matches!(id, "open" | "corner_a" | "corner_b" | "clear_selection")
+    matches!(
+        id,
+        "open" | "corner_a" | "corner_b" | "clear_selection" | "placement_options" | "radial"
+    )
 }
 
 fn find_binding(h: &dyn ClientHost, key: &str, modifiers: u32, placing: bool) -> Option<usize> {
@@ -859,16 +1118,37 @@ fn find_binding(h: &dyn ClientHost, key: &str, modifiers: u32, placing: bool) ->
             if is_placement_key(id) != placing {
                 return None;
             }
-            let handle = h.mod_key_mapping(CLIENT_ID, id).ok()?;
-            let (binding, mods) = handle.binding(h).ok()?;
+            let (binding, mods) = h.mod_key(CLIENT_ID, id)?;
             let expected = if mac_command(i, mods.bits) {
-                8
+                (mods.bits & !2) | 8
             } else {
                 mods.bits
             };
             (binding == key && expected == modifiers & 15).then_some(i)
         })
         .last()
+}
+
+fn vanilla_binding(h: &dyn ClientHost, action: &str, key: &str) -> bool {
+    h.mapping(action)
+        .ok()
+        .flatten()
+        .is_some_and(|m| match m.label.content {
+            TextContent::Translatable { key: label, .. } | TextContent::Keybind(label) => {
+                label == key
+            }
+            TextContent::Literal(label) => {
+                let named = match key {
+                    "key.mouse.left" => "Left Button",
+                    "key.mouse.right" => "Right Button",
+                    "key.mouse.middle" => "Middle Button",
+                    "key.keyboard.slash" => "/",
+                    _ => key.rsplit('.').next().unwrap_or(key),
+                };
+                label == key || label.eq_ignore_ascii_case(named)
+            }
+            _ => false,
+        })
 }
 
 fn command_allowed(h: &dyn ClientHost) -> bool {
@@ -906,7 +1186,8 @@ fn local_mailbox(h: &dyn ClientHost) -> Option<PathBuf> {
     if !server.integrated_local {
         return None;
     }
-    let folder = Path::new(server.save_folder?);
+    let folder = server.save_folder?;
+    let folder = Path::new(&folder);
     if folder.components().count() != 1 {
         return None;
     }
@@ -968,42 +1249,41 @@ impl State {
                 self.notify("Selection cleared");
             }
             "drag_selection" if !placing && self.a.zip(self.b).is_some() => self.toggle_drag(h),
-            "copy" if !placing && self.a.is_some() => self.execute(h, Control::Copy),
-            "paste" if !placing && self.clipboard.is_some() => {
-                self.execute(h, Control::Place(Placement::Free))
-            }
-            "overlay" if placing => self.guide.visible = !self.guide.visible,
-            "undo" | "redo" if !placing && command_allowed(h) => self.history(h, id == "undo"),
-            "place" if placing => {
-                if let Err(error) = self.commit_placement(h) {
-                    self.message = error;
+            "radial" => {}
+            "mix" if !placing => {
+                self.execute(h, Control::Mode(Mode::Mix));
+                if let Err(reason) = self.open_tab(h, Tab::Fill) {
+                    self.notify(reason);
                 }
             }
-            "rotate" | "rotate_x" | "rotate_z" if placing => {
-                self.transform.rotate(match id {
-                    "rotate_x" => RotationAxis::X,
-                    "rotate_z" => RotationAxis::Z,
-                    _ => RotationAxis::Y,
-                });
-                self.placement_transformed(h);
+            "placement_options" if placing && holding_orb => {
+                self.execute(h, Control::OpenDialog(Dialog::Placement));
             }
-            "anchor" if placing => self.lock_anchor(h),
-            "mirror" if placing => {
-                self.transform.mirror = !self.transform.mirror;
-                self.placement_transformed(h);
+            _ if !placing && shortcuts::tab(id).is_some() => {
+                if let Some(tab) = shortcuts::tab(id) {
+                    let _ = self.open_tab(h, tab);
+                }
             }
-            "invert" if placing => {
-                self.transform.invert = !self.transform.invert;
-                self.placement_transformed(h);
+            _ if is_placement_key(id) == placing
+                && (placing || matches!(id, "copy" | "paste") || command_allowed(h)) =>
+            {
+                if let Some(action) = shortcuts::control(id) {
+                    self.execute(h, action);
+                }
             }
-            "nudge_west" if placing => self.nudge(h, [-1, 0, 0]),
-            "nudge_east" if placing => self.nudge(h, [1, 0, 0]),
-            "nudge_north" if placing => self.nudge(h, [0, 0, -1]),
-            "nudge_south" if placing => self.nudge(h, [0, 0, 1]),
-            "cancel_placement" if placing => self.end_placement(),
             _ => {}
         }
         false
+    }
+
+    fn finish_radial(&mut self) {
+        if let Some(radial) = self.radial.take() {
+            self.queued = radial
+                .choice()
+                .map(|index| shortcuts::RADIAL[index].2.clone());
+            self.open_pending = false;
+            self.close_pending = true;
+        }
     }
 
     fn crosshair(&mut self, h: &dyn ClientHost, second: bool) {
@@ -1058,6 +1338,9 @@ impl State {
                 self.permitted = false;
                 self.status = "Server editor is not responding".into();
             } else {
+                self.pending_cut = None;
+                self.pending_wand_file = None;
+                self.pasted_bounds = None;
                 self.message = "Timed out waiting for the server".into();
             }
         }
@@ -1115,18 +1398,19 @@ impl State {
             write_atomic(&mail.join("request.json"), &bytes).map_err(|e| e.to_string())?;
         } else {
             let channel = PayloadId(UP.into());
-            if !h.has_channel(&channel) {
-                return Err(
-                    "Install Sunrise Creative Editor on this server to edit its world".into(),
-                );
-            }
             let total = bytes.len().div_ceil(PART) as u16;
             for (index, part) in bytes.chunks(PART).enumerate() {
                 h.send_payload_to_server(
                     &channel,
                     PayloadBytes(encode_part(id, index as u16, total, part)),
                 )
-                .map_err(|e| format!("The server could not receive the edit: {e:?}"))?;
+                .map_err(|e| match e {
+                    PayloadSendError::UnsupportedPeer(_) => {
+                        "Install the matching version of SCE on this server to edit its world"
+                            .into()
+                    }
+                    _ => format!("The server could not receive the edit: {e:?}"),
+                })?;
             }
         }
         self.serial = id;
@@ -1138,6 +1422,16 @@ impl State {
             self.message = "Waiting for the server…".into();
         }
         Ok(())
+    }
+
+    pub fn grant(&mut self, h: &mut dyn ClientHost, grant: Grant) -> Result<(), String> {
+        if !h
+            .local_player()
+            .is_some_and(|p| p.is_creative(h) == Some(true))
+        {
+            return Err("Switch to Creative to get an SCE item".into());
+        }
+        self.send(h, Action::Grant(grant))
     }
 
     fn response(&mut self, h: &mut dyn ClientHost, reply: Reply) {
@@ -1158,8 +1452,19 @@ impl State {
         }
         if !status {
             self.message = reply.message;
-            if reply.state == WAND_RESIZED {
+            if let Some(path) = self.pending_wand_file.take()
+                && reply.state != GRANTED
+            {
+                let _ = std::fs::remove_file(path);
+            }
+            if matches!(reply.state, WAND_RESIZED | GRANTED) {
                 self.notify(self.message.clone());
+            }
+            if let Some(file) = self.pending_cut.take()
+                && reply.state == APPLIED
+            {
+                self.clipboard = Some(file);
+                self.notify("Area cut to clipboard");
             }
             if reply.state == APPLIED {
                 self.selection = Selection::default();
@@ -1184,10 +1489,19 @@ impl State {
     }
 
     fn update_dimensions(&mut self) {
+        if let Some(Field::MixWeight(index)) = self.pick {
+            if let Some(weight) = self.input.parse::<u16>().ok().filter(|w| *w > 0)
+                && let Some(entry) = self.mix.get_mut(index)
+            {
+                entry.1 = weight;
+            }
+            return;
+        }
         let Some(value) = self.dimension_input() else {
             return;
         };
         match self.pick {
+            Some(Field::StackCount) => self.stack_count = value as usize,
             Some(Field::AllSizes) => {
                 self.primitive_size = [value; 3];
                 self.primitive_sizes_linked = true;
@@ -1266,6 +1580,16 @@ impl State {
     fn fill_materials(&self) -> Result<(Vec<String>, FillStyle), String> {
         let (materials, style) = match self.mode {
             Mode::Solid => (vec![self.material.clone()], FillStyle::Solid),
+            Mode::Mix => {
+                let mut weights = [0; MIX_SLOTS];
+                for (index, (_, weight)) in self.mix.iter().enumerate() {
+                    weights[index] = *weight;
+                }
+                (
+                    self.mix.iter().map(|(block, _)| block.clone()).collect(),
+                    FillStyle::Weighted { weights },
+                )
+            }
             Mode::Gradient => (
                 self.current_gradient().1,
                 FillStyle::Gradient {
@@ -1274,8 +1598,8 @@ impl State {
                 },
             ),
         };
-        if materials.first().is_none_or(String::is_empty) {
-            return Err("Choose a fill block first".into());
+        if materials.is_empty() || materials.iter().any(String::is_empty) {
+            return Err("Choose each fill block before applying".into());
         }
         Ok((materials, style))
     }
@@ -1296,6 +1620,8 @@ impl State {
         let bounds = self
             .bounds()
             .ok_or("Select at least one block to enable fill.")?;
+        let exact_states = blocks.is_none() && self.exact_states;
+        let exposed_only = blocks.is_none() && self.exposed_only;
         let blocks = if let Some(blocks) = blocks {
             blocks
         } else if let Some(checked) = &self.filter {
@@ -1314,7 +1640,7 @@ impl State {
         let sound = h
             .block_state_id(&materials[0])
             .and_then(|state| h.block_states().sound(state))
-            .map(|sound| sound.place.as_str().to_owned())
+            .map(|sound| sound.place.to_owned())
             .unwrap_or_else(|| "minecraft:block.stone.place".into());
         self.send(
             h,
@@ -1323,9 +1649,11 @@ impl State {
                 fill: Fill {
                     blocks,
                     include_air,
+                    exact_states,
+                    exposed_only,
                     materials,
                     style,
-                    preserve_states: self.mode != Mode::Solid || self.preserve_states,
+                    preserve_states: self.mode == Mode::Gradient || self.preserve_states,
                 },
             },
         )?;
@@ -1421,22 +1749,23 @@ impl State {
         mods: u32,
     ) -> Result<(), String> {
         let (id, _, _, _) = KEYS[index];
-        let mods = if mac_command(index, 2) && mods == 8 {
-            2
+        let mods = if mods & 8 != 0 {
+            if !mac_command(index, 2) {
+                return Err("Use Shift, Ctrl, or Alt for this binding".into());
+            }
+            (mods & !8) | 2
         } else {
             mods
         };
-        let handle = h
-            .mod_key_mapping(CLIENT_ID, id)
-            .map_err(|e| format!("{e:?}"))?;
+        if id == "radial" && key.starts_with("key.mouse.") {
+            return Err("Choose a keyboard key for the radial menu".into());
+        }
         if key != "key.keyboard.unknown" {
             for (i, (other, label, _, _)) in KEYS.iter().enumerate() {
                 if i == index || is_placement_key(id) != is_placement_key(other) {
                     continue;
                 }
-                if h.mod_key_mapping(CLIENT_ID, other)
-                    .ok()
-                    .and_then(|m| m.binding(h).ok())
+                if h.mod_key(CLIENT_ID, other)
                     .is_some_and(|(other, modifiers)| other == key && modifiers.bits == mods & 7)
                 {
                     return Err(format!("Already assigned to {label}"));
@@ -1459,12 +1788,7 @@ impl State {
                     "key.drop",
                     "key.swapOffhand",
                 ] {
-                    if h.vanilla_key_mapping(vanilla)
-                        .ok()
-                        .and_then(|m| m.binding(h).ok())
-                        == Some(key)
-                        && mods & 7 == 0
-                    {
+                    if mods & 7 == 0 && vanilla_binding(h, vanilla, key) {
                         return Err(format!(
                             "Conflicts with {}",
                             vanilla.trim_start_matches("key.")
@@ -1473,8 +1797,7 @@ impl State {
                 }
             }
         }
-        handle
-            .set_binding(h, key, ClientModifiers::new(mods & 7))
+        h.set_mod_key(CLIENT_ID, id, key, ClientModifiers::new(mods & 7))
             .map_err(|e| format!("{e:?}"))?;
         self.message = format!("Updated {}", KEYS[index].1);
         Ok(())
@@ -1498,7 +1821,7 @@ impl State {
             .block_states()
             .definition(state.block())
             .into_iter()
-            .flat_map(|definition| definition.iter())
+            .flatten()
             .map(|option| (option.name.to_owned(), option.values.to_vec()))
             .collect();
         self.property_row = 0;
@@ -1553,10 +1876,38 @@ impl State {
                 self.suggestion_row = 0;
             }
             Control::Focus(Field::FileName) => self.pick = Some(Field::FileName),
+            Control::Focus(
+                field @ (Field::MixBlock(_) | Field::MixWeight(_) | Field::StackCount),
+            ) => {
+                self.input.clear();
+                self.pick = Some(field);
+            }
             Control::Focus(field @ (Field::Size(_) | Field::AllSizes | Field::Color(_))) => {
                 self.pick = Some(field);
                 self.color_picker = None;
                 self.input.clear();
+            }
+            Control::SubmitField if self.dialog == Some(Dialog::Stack) => self.stack_preview(h)?,
+            Control::SubmitField if let Some(Field::MixBlock(index)) = self.pick => {
+                let value = self.input.trim().to_owned();
+                if self.suggest != 0 || self.set_mix_block(h, index, &value).is_err() {
+                    let suggested = self
+                        .suggestions()
+                        .get(self.suggest)
+                        .ok_or("Choose a block for the mix")?
+                        .to_string();
+                    self.set_mix_block(h, index, &suggested)?;
+                }
+            }
+            Control::SubmitField if let Some(Field::MixWeight(index)) = self.pick => {
+                let weight = self
+                    .input
+                    .parse::<u16>()
+                    .ok()
+                    .filter(|w| *w > 0)
+                    .ok_or("Enter a positive weight")?;
+                self.mix.get_mut(index).ok_or("No mix entry")?.1 = weight;
+                self.pick = None;
             }
             Control::SubmitField if self.dialog == Some(Dialog::Save) => {
                 self.confirm_file(h, false)?
@@ -1599,8 +1950,12 @@ impl State {
             Control::Mode(mode) => {
                 self.mode = mode;
                 self.mode_picker = false;
+                if mode == Mode::Mix && self.mix.is_empty() {
+                    self.mix.push((self.material.clone(), 1));
+                }
             }
             Control::ChooseBlock(block) => self.set_block(h, &block)?,
+            Control::ChooseMixBlock(index, block) => self.set_mix_block(h, index, &block)?,
             Control::ChooseProperty(key, value) => {
                 let mut properties = edit::properties(&self.material);
                 properties.insert(&key, &value);
@@ -1615,9 +1970,10 @@ impl State {
             }
             Control::PreserveStates => self.preserve_states = !self.preserve_states,
             Control::ToggleFilter(block) => {
-                let checked = self
-                    .filter
-                    .get_or_insert_with(|| self.selection.blocks.keys().cloned().collect());
+                if self.filter.is_none() {
+                    self.filter = Some(self.replacing_blocks().keys().cloned().collect());
+                }
+                let checked = self.filter.as_mut().unwrap();
                 if !checked.remove(&block) {
                     checked.insert(block);
                 }
@@ -1627,8 +1983,7 @@ impl State {
             }
             Control::SelectInvert => {
                 self.filter = Some(
-                    self.selection
-                        .blocks
+                    self.replacing_blocks()
                         .keys()
                         .filter(|id| {
                             self.filter
@@ -1700,6 +2055,14 @@ impl State {
                     return Err("Choose a full block or Air for the primitive".into());
                 }
                 let (materials, style) = self.fill_materials()?;
+                if self.mode == Mode::Mix
+                    && materials.iter().any(|name| {
+                        !h.block_state_id(name)
+                            .is_some_and(|state| self.primitive_block(h, name, state))
+                    })
+                {
+                    return Err("Choose full blocks or Air for the primitive mix".into());
+                }
                 if let Control::PlacePrimitive(placement) = c {
                     let file = self.primitive.generate(
                         self.primitive_size,
@@ -1712,6 +2075,7 @@ impl State {
                     let material_name = match style {
                         FillStyle::Solid => workflow::name(edit::block(&materials[0])),
                         FillStyle::Gradient { .. } => self.gradient_name().to_owned(),
+                        FillStyle::Weighted { .. } => "Weighted Mix".into(),
                     };
                     let wand = wand::Wand::new(
                         self.primitive,
@@ -1720,8 +2084,13 @@ impl State {
                         style,
                         self.hollow,
                     );
-                    self.message = wand::give(h, wand, &material_name)?;
-                    self.notify(self.message.clone());
+                    self.grant(
+                        h,
+                        Grant::Wand {
+                            wand,
+                            material: material_name,
+                        },
+                    )?;
                     self.close_pending = true;
                 }
             }
@@ -1754,6 +2123,9 @@ impl State {
             Control::Undo => self.history(h, true),
             Control::Redo => self.history(h, false),
             Control::Copy => {
+                if self.pending_cut.is_some() {
+                    return Err("Wait for the cut to finish".into());
+                }
                 let file = self.capture(h)?;
                 if file.cells.is_empty() {
                     return Err("The copy options exclude every selected block".into());
@@ -1761,9 +2133,43 @@ impl State {
                 self.set_clipboard(file);
                 self.notify("Area copied to clipboard");
             }
+            Control::Cut => self.cut_selection(h)?,
+            Control::Move => self.move_selection(h)?,
+            Control::Stack => {
+                self.bounds().ok_or("Select at least one block to stack")?;
+                self.open_dialog(h, Dialog::Stack)?;
+            }
+            Control::StackPreview => self.stack_preview(h)?,
+            Control::StackDirection => {
+                self.stack_direction = (self.stack_direction + 1) % workflow::STACK_DIRECTIONS.len()
+            }
+            Control::ClipboardWand => self.make_clipboard_wand(h)?,
+            Control::ExactStates => {
+                self.exact_states = !self.exact_states;
+                self.filter = None;
+                self.replace_row = 0;
+            }
+            Control::ExposedOnly => self.exposed_only = !self.exposed_only,
+            Control::AddMixBlock => {
+                if self.mix.len() < MIX_SLOTS {
+                    let index = self.mix.len();
+                    self.mix.push((String::new(), 1));
+                    self.perform(h, Control::Focus(Field::MixBlock(index)))?;
+                }
+            }
+            Control::RemoveMixBlock(index) => {
+                if index < self.mix.len() {
+                    self.mix.remove(index);
+                    self.pick = None;
+                }
+            }
+            Control::PlacementCommand(action) => self.placement_command(h, action)?,
             Control::CopyAir => self.copy_flags.air = !self.copy_flags.air,
             Control::CopyDirt => self.copy_flags.dirt = !self.copy_flags.dirt,
             Control::CopyWater => self.copy_flags.water = !self.copy_flags.water,
+            Control::OpenDialog(Dialog::Placement) if !self.placing() => {
+                return Err("Begin a placement first".into());
+            }
             Control::OpenDialog(dialog) => self.open_dialog(h, dialog)?,
             Control::ChooseFile(i) => self.choose_file(i),
             Control::ToggleFormat => {
@@ -1783,8 +2189,7 @@ impl State {
             Control::Rebind(i, key, mods) => self.bind(h, i, &key, mods)?,
             Control::Reset(i) => {
                 let (id, label, _, _) = KEYS[i];
-                h.mod_key_mapping(CLIENT_ID, id)
-                    .and_then(|m| m.reset_binding(h))
+                h.reset_mod_key(CLIENT_ID, id)
                     .map_err(|e| format!("{e:?}"))?;
                 self.message = format!("Reset {label}");
             }
@@ -1793,35 +2198,25 @@ impl State {
         Ok(())
     }
 
-    fn command(&mut self, h: &mut dyn ClientHost, i: &CommandInvocation) {
-        let Some(action) = i.literals.get(1).map(String::as_str) else {
-            return;
-        };
-        let arg = |name| match i.argument(name) {
-            Some(CommandArgumentValue::String(value)) => Some(value.as_str()),
-            _ => None,
-        };
+    fn command(&mut self, h: &mut dyn ClientHost, i: &shortcuts::Invocation<'_>) {
+        let action = i.action;
+        let arg = |name| i.argument(name);
         self.command_running = true;
         self.message.clear();
         let result = (|| match action {
-            "remote" | "r" => {
-                self.message = orb::give(h)?;
-                Ok(())
-            }
+            "remote" | "r" => self.grant(h, Grant::Orb),
             "guide" => {
                 self.tab = Tab::Clipboard;
                 self.open_pending = true;
                 Ok(())
             }
-            "gradient" => self.gradient_command(
-                h,
-                i.literals.get(2).map(String::as_str) == Some("add"),
-                arg("name").unwrap_or_default(),
-            ),
+            "gradient" if matches!(i.option, Some("add" | "remove")) => {
+                self.gradient_command(h, i.option == Some("add"), arg("name").unwrap_or_default())
+            }
             "pos1" | "pos2" => {
                 let second = action == "pos2";
-                if let Some(CommandArgumentValue::BlockPos(p)) = i.argument("where") {
-                    self.corner(second, *p);
+                if let Some(p) = arg("where") {
+                    self.corner(second, shortcuts::position(h, p)?);
                 } else {
                     self.crosshair(h, second);
                 }
@@ -1829,6 +2224,7 @@ impl State {
             }
             "set" | "replace" => {
                 self.mode = Mode::Solid;
+                self.tab = Tab::Fill;
                 self.set_block(
                     h,
                     arg(if action == "set" { "block" } else { "to" }).ok_or("Missing block")?,
@@ -1854,7 +2250,6 @@ impl State {
                 self.apply_fill(h, Some(filter), include_air)
             }
             "copy" => self.perform(h, Control::Copy),
-            "paste" => self.begin_placement(h, Placement::Free),
             "apply" => self.perform(h, Control::Apply),
             "undo" => self.perform(h, Control::Undo),
             "redo" => self.perform(h, Control::Redo),
@@ -1884,7 +2279,12 @@ impl State {
                             "shift" => 1,
                             "ctrl" | "control" => 2,
                             "alt" => 4,
-                            _ => return Err("Use Shift, Ctrl, or Alt as binding modifiers".into()),
+                            "cmd" | "command" => 8,
+                            _ => {
+                                return Err(
+                                    "Use Shift, Ctrl, Alt, or Cmd as binding modifiers".into()
+                                );
+                            }
                         };
                     } else {
                         let name = if part.starts_with("key.") {
@@ -1897,7 +2297,7 @@ impl State {
                 }
                 Err("Missing key".into())
             }
-            _ => Ok(()),
+            _ => self.shortcut_command(h, i, action),
         })();
         self.command_running = false;
         if let Err(error) = result {

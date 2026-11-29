@@ -69,6 +69,26 @@ pub fn gradient_index(
     left + usize::from(scaled.fract() >= threshold && left + 1 < count)
 }
 
+pub fn valid_weights(weights: &[u16; crate::protocol::MIX_SLOTS], count: usize) -> bool {
+    (1..=weights.len()).contains(&count)
+        && weights[..count].iter().all(|w| *w > 0)
+        && weights[count..].iter().all(|w| *w == 0)
+}
+
+pub fn weighted_index(point: Point, weights: &[u16]) -> usize {
+    let total = weights.iter().map(|&weight| u64::from(weight)).sum::<u64>();
+    let mut pick = position_random(point, 0xc1e4_8a99_34ba_6137) % total;
+    weights
+        .iter()
+        .position(|&weight| {
+            let weight = u64::from(weight);
+            let hit = pick < weight;
+            pick = pick.saturating_sub(weight);
+            hit
+        })
+        .unwrap_or(0)
+}
+
 pub const AIR: &str = "minecraft:air";
 
 pub fn block(state: &str) -> &str {
@@ -113,15 +133,21 @@ pub fn replacements(
             Some((direction, gradient_range(bounds, direction), dithering))
         }
         FillStyle::Gradient { .. } => return Err("Invalid gradient direction or dithering".into()),
-        FillStyle::Solid => None,
+        FillStyle::Weighted { weights } if !valid_weights(&weights, materials.len()) => {
+            return Err("Enter a positive weight for each mix block".into());
+        }
+        FillStyle::Solid | FillStyle::Weighted { .. } => None,
     };
     let mut cache = std::collections::HashMap::new();
     cells
         .iter()
         .map(|(position, before)| {
-            let index = gradient.map_or(0, |(direction, range, dithering)| {
-                gradient_index(*position, direction, range, materials.len(), dithering)
-            });
+            let index = match fill.style {
+                FillStyle::Weighted { weights } => weighted_index(*position, &weights),
+                _ => gradient.map_or(0, |(direction, range, dithering)| {
+                    gradient_index(*position, direction, range, materials.len(), dithering)
+                }),
+            };
             if let Some(state) = cache.get(&(before.as_str(), index)) {
                 return Ok(String::clone(state));
             }
@@ -165,7 +191,7 @@ fn transfer(host: &dyn Host, source: &str, target: BlockState) -> Result<String,
     let mut values = properties(&target_string);
     let definitions = host.block_states().definition(target.block());
     for (key, value) in properties(source) {
-        if definitions.is_some_and(|defs| {
+        if definitions.as_ref().is_some_and(|defs| {
             defs.iter()
                 .any(|def| def.name == key && def.values.iter().any(|v| v == value))
         }) {

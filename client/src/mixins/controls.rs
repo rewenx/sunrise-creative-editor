@@ -11,6 +11,22 @@ fn consume_placement_key(
         return core::ops::ControlFlow::Continue(());
     }
     let name = sunrise_client::keybinds::key_name(key);
+    use winit::keyboard::KeyCode;
+    if name == Some("key.keyboard.slash")
+        || matches!(
+            key,
+            KeyCode::ShiftLeft
+                | KeyCode::ShiftRight
+                | KeyCode::ControlLeft
+                | KeyCode::ControlRight
+                | KeyCode::AltLeft
+                | KeyCode::AltRight
+                | KeyCode::SuperLeft
+                | KeyCode::SuperRight
+        )
+    {
+        return core::ops::ControlFlow::Continue(());
+    }
     if name.is_some_and(|name| {
         game.settings.keys.translated_mappings(name).any(|mapping| {
             matches!(

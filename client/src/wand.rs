@@ -1,7 +1,10 @@
 use crate::{Primitive, Schematic, State, orb, protocol::*, workflow::Placement};
 use mod_api::*;
 use mod_serde::{Deserialize, Serialize};
-use std::hash::{BuildHasher, RandomState};
+use std::{
+    hash::{BuildHasher, RandomState},
+    path::PathBuf,
+};
 
 const DATA: &str = "sunrise_creative_editor:primitive_wand";
 const MAX_DATA: usize = 48 * 1024;
@@ -18,7 +21,7 @@ const MODELS: [&str; 10] = [
     "wand_floating_tip",
 ];
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(crate = "mod_serde")]
 pub struct Wand {
     pub id: u64,
@@ -27,6 +30,8 @@ pub struct Wand {
     materials: Vec<String>,
     style: FillStyle,
     hollow: bool,
+    #[serde(default)]
+    pub clipboard: bool,
 }
 
 pub struct Held {
@@ -49,14 +54,23 @@ impl Wand {
             materials,
             style,
             hollow,
+            clipboard: false,
         }
     }
 
     fn valid(&self) -> bool {
+        if self.clipboard {
+            return self.size.iter().all(|&n| n > 0)
+                && self.materials.is_empty()
+                && self.style_is_solid();
+        }
         fits(self.size)
             && !self.materials.is_empty()
             && match self.style {
                 FillStyle::Solid => self.materials.len() == 1,
+                FillStyle::Weighted { weights } => {
+                    crate::edit::valid_weights(&weights, self.materials.len())
+                }
                 FillStyle::Gradient {
                     direction,
                     dithering,
@@ -68,14 +82,28 @@ impl Wand {
             }
     }
 
+    fn style_is_solid(&self) -> bool {
+        matches!(self.style, FillStyle::Solid)
+    }
+
+    fn storage(&self, host: &dyn ClientHost) -> PathBuf {
+        crate::library(host)
+            .join("wands")
+            .join(format!("{:016x}.schem", self.id))
+    }
+
     fn model(&self) -> &'static str {
         MODELS[(self.id % MODELS.len() as u64) as usize]
     }
 
     fn name(&self) -> String {
+        if self.clipboard {
+            return "Clipboard Wand".into();
+        }
         let shape = self.primitive.label();
         let fill = match self.style {
             FillStyle::Gradient { .. } => " Gradient",
+            FillStyle::Weighted { .. } => " Mix",
             FillStyle::Solid
                 if self
                     .materials
@@ -90,10 +118,30 @@ impl Wand {
     }
 
     pub fn label(&self) -> String {
-        format!("{} · {}", self.primitive.label(), size_label(self.size))
+        let name = if self.clipboard {
+            "Clipboard"
+        } else {
+            self.primitive.label()
+        };
+        format!("{name} · {}", size_label(self.size))
     }
 
-    fn generate(&self, h: &dyn Host) -> Result<Schematic, String> {
+    fn generate(&self, h: &dyn ClientHost) -> Result<Schematic, String> {
+        if self.clipboard {
+            let path = self.storage(h);
+            if !path.is_file() {
+                return Err(
+                    "This wand's saved build is missing from the local schematic library".into(),
+                );
+            }
+            return Schematic::load(&path, h).and_then(|file| {
+                if (1..=MAX_EDIT).contains(&file.cells.len()) {
+                    Ok(file)
+                } else {
+                    Err("The wand's saved build exceeds the placement limit".into())
+                }
+            });
+        }
         if !self.valid()
             || self
                 .materials
@@ -135,11 +183,10 @@ fn size_label([w, h, d]: Point) -> String {
     format!("{w} × {h} × {d}")
 }
 
-fn read(view: ItemStackView<'_>, carrier: ItemKey) -> Option<(ItemStack, Wand)> {
-    if view.item() != carrier {
+fn read(stack: &ItemStack, carrier: ItemKey) -> Option<Wand> {
+    if stack.item() != carrier {
         return None;
     }
-    let stack = view.project()?;
     let Tag::String(data) = stack
         .components()?
         .as_nbt()
@@ -152,24 +199,25 @@ fn read(view: ItemStackView<'_>, carrier: ItemKey) -> Option<(ItemStack, Wand)> 
         return None;
     }
     let wand: Wand = mod_json::from_str(&data.to_string().ok()?).ok()?;
-    wand.valid().then_some((stack, wand))
+    wand.valid().then_some(wand)
 }
 
 pub fn held(h: &dyn ClientHost) -> Option<Held> {
     let player = h.local_player()?;
     let carrier = orb::carrier(h)?;
     let slot = player.selected_slot(h)? as u32;
-    player.with_inventory(h, |inventory| {
-        let (_, wand) = read(inventory.get(slot)?, carrier)?;
-        Some(Held { slot, wand })
-    })?
+    let inventory = player.inventory_slots(h)?;
+    let (_, stack) = inventory.iter().find(|(index, _)| *index == slot)?;
+    Some(Held {
+        slot,
+        wand: read(stack, carrier)?,
+    })
 }
 
-pub fn give(h: &mut dyn ClientHost, wand: Wand, material_name: &str) -> Result<String, String> {
-    let player = h.local_player().ok_or("Player inventory unavailable")?;
+pub fn stack(h: &dyn Host, wand: Wand, material_name: &str) -> Result<(ItemStack, String), String> {
     let carrier = orb::carrier(h).ok_or("Wand item unavailable")?;
-    if player.is_creative(h) != Some(true) {
-        return Err("Switch to Creative to make a wand".into());
+    if material_name.len() > 1024 {
+        return Err("Wand material name is too long".into());
     }
     if !wand.valid() {
         return Err("Choose a fill and a size of at most 65,536 blocks".into());
@@ -201,31 +249,15 @@ pub fn give(h: &mut dyn ClientHost, wand: Wand, material_name: &str) -> Result<S
         )
         .map_err(|e| format!("Could not make the wand: {e:?}"))?;
     stack
-        .set_lore(h, &[Text::literal(material_name)])
+        .apply_components(
+            &[(
+                "minecraft:lore".into(),
+                Tag::List(vec![Tag::String(material_name.into())]),
+            )]
+            .into(),
+        )
         .map_err(|e| format!("Could not write the wand tooltip: {e:?}"))?;
-    if player
-        .give_creative(h, &stack)
-        .map_err(|e| format!("Could not give the wand: {e:?}"))?
-        .is_some()
-    {
-        return Err("Make space in your inventory for the wand".into());
-    }
-    let hotbar = player
-        .with_inventory(h, |inventory| {
-            inventory
-                .iter()
-                .filter(|(slot, _)| *slot < 9)
-                .find_map(|(slot, stack)| {
-                    read(stack, carrier)
-                        .filter(|(_, w)| w.id == wand.id)
-                        .map(|_| slot)
-                })
-        })
-        .flatten();
-    if let Some(slot) = hotbar {
-        let _ = h.select_hotbar_slot(slot as u8);
-    }
-    Ok(format!("Added {name} to your inventory"))
+    Ok((stack, name))
 }
 
 pub fn resize(
@@ -240,10 +272,16 @@ pub fn resize(
     }
     let carrier = orb::carrier(h).ok_or("Wand item unavailable")?;
     let (mut stack, mut wand) = player
-        .with_inventory(h, |inventory| read(inventory.get(slot)?, carrier))
-        .flatten()
-        .filter(|(_, wand)| wand.id == id)
+        .inventory_slots(h)
+        .and_then(|inventory| inventory.into_iter().find(|(index, _)| *index == slot))
+        .and_then(|(_, stack)| {
+            let wand = read(&stack, carrier).filter(|w| w.id == id)?;
+            Some((stack, wand))
+        })
         .ok_or("Hold the wand you want to resize")?;
+    if wand.clipboard {
+        return Err("Clipboard wands keep the saved build's dimensions".into());
+    }
     let next = next_size(wand.size, delta);
     if next == wand.size {
         return Ok(if delta > 0 {
@@ -274,6 +312,40 @@ pub fn resize(
 }
 
 impl State {
+    pub fn make_clipboard_wand(&mut self, h: &mut dyn ClientHost) -> Result<(), String> {
+        let player = h.local_player().ok_or("Player inventory unavailable")?;
+        if player.is_creative(h) != Some(true) {
+            return Err("Switch to Creative to make a wand".into());
+        }
+        let file = self.clipboard.as_ref().ok_or("Copy Something First")?;
+        if !(1..=MAX_EDIT).contains(&file.cells.len()) {
+            return Err("Clipboard wands support at most 65,536 positions".into());
+        }
+        let bounds = file
+            .bounds()
+            .and_then(Bounds::size)
+            .ok_or("The build has no size")?;
+        let size = bounds.map(|n| n as i32);
+        let mut wand = Wand::new(Primitive::Cuboid, size, Vec::new(), FillStyle::Solid, false);
+        wand.clipboard = true;
+        let path = wand.storage(h);
+        std::fs::create_dir_all(path.parent().ok_or("Missing wand library")?)
+            .map_err(|e| format!("Could not create the wand library: {e}"))?;
+        file.save_as(&path, false)?;
+        let material = format!("Saved clipboard · {}", size_label(size));
+        match self.grant(h, Grant::Wand { wand, material }) {
+            Ok(()) => {
+                self.pending_wand_file = Some(path);
+                self.close_pending = true;
+                Ok(())
+            }
+            Err(reason) => {
+                let _ = std::fs::remove_file(path);
+                Err(reason)
+            }
+        }
+    }
+
     pub fn sync_wand(&mut self, h: &mut dyn ClientHost, held: Option<Held>) {
         let id = held.as_ref().map(|held| held.wand.id);
         let old_id = self.held_wand.as_ref().map(|held| held.wand.id);
@@ -315,6 +387,9 @@ impl State {
             return Ok(());
         };
         if modifiers & 1 != 0 {
+            if held.wand.clipboard {
+                return Err("Clipboard wands keep the saved build's dimensions".into());
+            }
             if !crate::command_allowed(h) {
                 return Err("Requires Creative mode or OP to resize".into());
             }

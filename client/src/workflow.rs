@@ -11,6 +11,7 @@ pub struct Selection {
     bounds: Option<Bounds>,
     next: usize,
     pub blocks: BTreeMap<String, usize>,
+    pub states: BTreeMap<String, usize>,
     pub non_air: usize,
     pub missing: usize,
     pub ready: bool,
@@ -47,6 +48,7 @@ impl Selection {
             if !edit::is_air(&value) {
                 self.non_air += 1;
                 *self.blocks.entry(edit::block(&value).into()).or_default() += 1;
+                *self.states.entry(value).or_default() += 1;
             }
         }
         self.next = end;
@@ -90,6 +92,7 @@ pub enum Placement {
     B,
     Free,
     Locked,
+    Stack,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,6 +100,8 @@ pub enum Dialog {
     Save,
     Open,
     BuildList,
+    Stack,
+    Placement,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -118,6 +123,51 @@ impl FileType {
             Self::Litematica => Self::Sponge,
         }
     }
+}
+
+pub const STACK_DIRECTIONS: [(&str, Option<Point>); 7] = [
+    ("Facing", None),
+    ("Up", Some([0, 1, 0])),
+    ("Down", Some([0, -1, 0])),
+    ("North", Some([0, 0, -1])),
+    ("South", Some([0, 0, 1])),
+    ("East", Some([1, 0, 0])),
+    ("West", Some([-1, 0, 0])),
+];
+
+fn stack_file(file: Schematic, copies: usize, direction: Point) -> Result<Schematic, String> {
+    if copies == 0
+        || file
+            .cells
+            .len()
+            .checked_mul(copies)
+            .is_none_or(|n| n > MAX_EDIT)
+    {
+        return Err("Choose at least one copy with a total of at most 65,536 positions".into());
+    }
+    let size = file
+        .bounds()
+        .and_then(Bounds::size)
+        .ok_or("The selection is empty")?;
+    let axis = direction
+        .iter()
+        .position(|n| *n != 0)
+        .ok_or("Choose a stack direction")?;
+    let step = i32::try_from(size[axis]).map_err(|_| "Stack is out of range")? * direction[axis];
+    let mut result = Schematic::default();
+    for copy in 1..=copies {
+        let shift = step
+            .checked_mul(copy as i32)
+            .ok_or("Stack is out of range")?;
+        for (&position, voxel) in &file.cells {
+            let mut destination = position;
+            destination[axis] = destination[axis]
+                .checked_add(shift)
+                .ok_or("Stack is out of range")?;
+            result.cells.insert(destination, voxel.clone());
+        }
+    }
+    Ok(result)
 }
 
 pub fn name(id: &str) -> String {
@@ -331,6 +381,76 @@ impl State {
         Ok(())
     }
 
+    pub fn cut_selection(&mut self, h: &mut dyn ClientHost) -> Result<(), String> {
+        let file = self.capture_for_transfer(h)?;
+        let source = self.source_cells(h, &file)?;
+        self.send(
+            h,
+            Action::Transfer {
+                source,
+                blocks: Vec::new(),
+            },
+        )?;
+        self.pending_cut = Some(file);
+        Ok(())
+    }
+
+    pub fn move_selection(&mut self, h: &mut dyn ClientHost) -> Result<(), String> {
+        let file = self.capture_for_transfer(h)?;
+        let source = self.source_cells(h, &file)?;
+        self.begin_placement_with(h, Placement::Free, Some(file))?;
+        self.move_source = Some(source);
+        Ok(())
+    }
+
+    fn capture_for_transfer(&self, h: &dyn ClientHost) -> Result<Schematic, String> {
+        let file = self.capture(h)?;
+        if file.cells.is_empty() {
+            return Err("The copy options exclude every selected block".into());
+        }
+        if file.omitted != 0 {
+            return Err("The selection contains block data that SCE cannot transfer safely".into());
+        }
+        if file.cells.len() > MAX_EDIT {
+            return Err("Transfer supports at most 65,536 positions".into());
+        }
+        Ok(file)
+    }
+
+    fn source_cells(
+        &self,
+        h: &dyn ClientHost,
+        file: &Schematic,
+    ) -> Result<Vec<(Point, Voxel)>, String> {
+        let bounds = self.bounds().ok_or("Select at least one block first")?;
+        file.transformed(h, bounds.min, Transform::default(), true)
+    }
+
+    pub fn stack_preview(&mut self, h: &mut dyn ClientHost) -> Result<(), String> {
+        use crate::selection_drag::Ray;
+        let bounds = self.bounds().ok_or("Select at least one block to stack")?;
+        let file = self.capture(h)?;
+        if file.cells.is_empty() {
+            return Err("The copy options exclude every selected block".into());
+        }
+        let direction = STACK_DIRECTIONS[self.stack_direction].1.unwrap_or_else(|| {
+            let direction = Ray::player(h).map_or([0., 0., 1.], |ray| ray.direction);
+            let axis = if direction[0].abs() > direction[2].abs() {
+                0
+            } else {
+                2
+            };
+            let mut step = [0; 3];
+            step[axis] = if direction[axis] < 0. { -1 } else { 1 };
+            step
+        });
+        let stacked = stack_file(file, self.stack_count, direction)?;
+        self.begin_placement_with(h, Placement::Stack, Some(stacked))?;
+        self.move_anchor(h, bounds.min);
+        self.dialog = None;
+        Ok(())
+    }
+
     pub fn set_clipboard(&mut self, schematic: Schematic) {
         self.message = format!("Copied {} positions", schematic.cells.len());
         self.clipboard = Some(schematic);
@@ -347,7 +467,7 @@ impl State {
         } else {
             None
         };
-        if dialog != Dialog::BuildList {
+        if matches!(dialog, Dialog::Save | Dialog::Open) {
             self.refresh_library(h)?;
         }
         self.dialog = Some(dialog);
@@ -472,6 +592,7 @@ impl State {
         let anchor = top
             .map(|point| pin(file, Transform::default(), point, [0; 3]))
             .transpose()?;
+        self.move_source = None;
         self.anchor = anchor;
         self.placement = Some(placement);
         self.placement_schematic = primitive;
@@ -636,6 +757,7 @@ impl State {
     pub fn end_placement(&mut self) {
         crate::native_controls::set_placing(false);
         self.placement = None;
+        self.move_source = None;
         self.wand_preview = None;
         self.placement_schematic = None;
         self.placement_contact = PlacementContact::default();
@@ -660,10 +782,18 @@ impl State {
             return Err("World placement supports at most 65,536 positions".into());
         }
         let blocks = file.transformed(h, anchor, self.transform, true)?;
-        let selected = (self.select_pasted && self.wand_preview.is_none())
-            .then(|| crate::guide::bounds(blocks.iter().map(|(position, _)| *position)))
-            .flatten();
-        self.send(h, Action::Place { blocks })?;
+        let selected = ((self.select_pasted || self.move_source.is_some())
+            && self.wand_preview.is_none())
+        .then(|| crate::guide::bounds(blocks.iter().map(|(position, _)| *position)))
+        .flatten();
+        let action = match &self.move_source {
+            Some(source) => Action::Transfer {
+                source: source.clone(),
+                blocks,
+            },
+            None => Action::Place { blocks },
+        };
+        self.send(h, action)?;
         self.pasted_bounds = selected;
         Ok(())
     }
@@ -682,41 +812,44 @@ impl State {
         if self.build_rows.is_empty() {
             return Err("The clipboard contains no non-air blocks".into());
         }
-        if let Some(player) = h.local_player().filter(|p| p.is_creative(h) == Some(true))
+        if h.local_player()
+            .is_some_and(|p| p.is_creative(h) == Some(true))
             && self.build_rows.len() <= 700
+            && self
+                .grant(h, Grant::BuildList(self.build_rows.clone()))
+                .is_ok()
         {
-            let item = Identifier::parse("minecraft:written_book")
-                .ok()
-                .and_then(|id| h.item_key(&id))
-                .ok_or("Written book unavailable")?;
-            let mut book = ItemStack::of(item);
-            let pages = self
-                .build_rows
-                .chunks(7)
-                .map(|rows| Tag::compound([("raw", Tag::String(rows.join("\n").as_str().into()))]))
-                .collect();
-            let content = Tag::compound([
-                (
-                    "title",
-                    Tag::compound([("raw", Tag::String("SCE Build List".into()))]),
-                ),
-                ("author", Tag::String("Sunrise Creative Editor".into())),
-                ("pages", Tag::List(pages)),
-                ("resolved", Tag::Byte(1)),
-            ]);
-            book.apply_components(&[("minecraft:written_book_content".into(), content)].into())
-                .map_err(|e| format!("Could not create the build list book: {e:?}"))?;
-            if player
-                .give_creative(h, &book)
-                .map_err(|e| format!("Could not give the build list book: {e:?}"))?
-                .is_none()
-            {
-                self.message = "Build List book added to your inventory".into();
-                return Ok(());
-            }
+            return Ok(());
         }
         self.open_dialog(h, Dialog::BuildList)
     }
+}
+
+pub fn build_book(h: &dyn Host, rows: &[String]) -> Result<ItemStack, String> {
+    if rows.is_empty() || rows.len() > 700 || rows.iter().any(|row| row.len() > 256) {
+        return Err("Build List is too large for one book".into());
+    }
+    let item = Identifier::parse("minecraft:written_book")
+        .ok()
+        .and_then(|id| h.item_key(&id))
+        .ok_or("Written book unavailable")?;
+    let mut book = ItemStack::of(item);
+    let pages = rows
+        .chunks(7)
+        .map(|rows| Tag::compound([("raw", Tag::String(rows.join("\n").as_str().into()))]))
+        .collect();
+    let content = Tag::compound([
+        (
+            "title",
+            Tag::compound([("raw", Tag::String("SCE Build List".into()))]),
+        ),
+        ("author", Tag::String("Sunrise Creative Editor".into())),
+        ("pages", Tag::List(pages)),
+        ("resolved", Tag::Byte(1)),
+    ]);
+    book.apply_components(&[("minecraft:written_book_content".into(), content)].into())
+        .map_err(|e| format!("Could not create the build list book: {e:?}"))?;
+    Ok(book)
 }
 
 #[cfg(test)]

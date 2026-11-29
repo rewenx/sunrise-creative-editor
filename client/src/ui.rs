@@ -313,6 +313,10 @@ impl Panel<'_> {
 }
 
 pub fn draw(host: &dyn ClientHost, s: &mut State, draw: &mut dyn DrawContext, mouse: [f32; 2]) {
+    if s.radial.is_some() {
+        draw_radial(s, draw, mouse);
+        return;
+    }
     let [w, h] = draw.size();
     let scale = ((w - 12.) / WIDTH).min((h - 12.) / HEIGHT).min(1.35);
     if scale <= 0. {
@@ -413,7 +417,7 @@ fn fill(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
     p.fill([145., 48., 1., 152.], LINE);
     p.line("Replacing", 10., 54., 128., p.accent);
     p.line("Select:", 10., 72., 36., MUTED);
-    let available = !s.selection.blocks.is_empty();
+    let available = !s.replacing_blocks().is_empty();
     for (rect, label, action) in [
         ([47., 68., 21., 15.], "All", Control::SelectAll(true)),
         ([70., 68., 29., 15.], "None", Control::SelectAll(false)),
@@ -427,7 +431,19 @@ fn fill(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
         s.include_air,
         Control::Air,
     );
-    let blocks = &s.selection.blocks;
+    p.check(
+        [10., 102., 130., 15.],
+        "Match exact states",
+        s.exact_states,
+        Control::ExactStates,
+    );
+    p.check(
+        [10., 118., 130., 15.],
+        "Exposed surfaces",
+        s.exposed_only,
+        Control::ExposedOnly,
+    );
+    let blocks = s.replacing_blocks();
     let max = previews::grid_max(blocks.len());
     let row = s.replace_row.min(max);
     let mut tooltip = None;
@@ -438,7 +454,7 @@ fn fill(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
         .enumerate()
     {
         let x = 10. + (i % previews::GRID_COLUMNS) as f32 * 20.;
-        let y = 106. + (i / previews::GRID_COLUMNS) as f32 * 22.;
+        let y = 136. + (i / previews::GRID_COLUMNS) as f32 * 19.;
         let rect = [x, y, 18., 18.];
         let checked = s.filter.as_ref().is_none_or(|filter| filter.contains(id));
         let hit = Hit {
@@ -470,12 +486,17 @@ fn fill(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
             p.fill([x + 1., y + 1., 16., 16.], 0x42212830);
         }
         if hover {
-            tooltip = Some((x, y, workflow::name(id)));
+            let title = if s.exact_states && id.contains('[') {
+                id.strip_prefix("minecraft:").unwrap_or(id).to_owned()
+            } else {
+                workflow::name(id)
+            };
+            tooltip = Some((x, y, title));
         }
         p.hits.push(hit);
     }
     p.scrollbar(
-        [133., 106., 7., 84.],
+        [133., 136., 7., 55.],
         ScrollArea::Replacing,
         row,
         max,
@@ -501,8 +522,8 @@ fn fill(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
     );
     materials(p, h, s);
     if let Some((x, y, title)) = tooltip {
-        let width = (p.draw.text_width(&title) + 9.).min(160.);
-        let x = x.min(145. - width).max(7.);
+        let width = (p.draw.text_width(&title) + 9.).min(WIDTH - 14.);
+        let x = x.min(WIDTH - width - 7.).max(7.);
         p.fill([x, y - 15., width, 14.], LINE);
         p.fill([x + 1., y - 14., width - 2., 12.], 0xff101f28);
         p.line(&title, x + 4., y - 12., width - 8., TEXT);
@@ -531,10 +552,10 @@ fn materials(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
     p.line("Fill With", 153., 54., 219., p.accent);
     p.button(
         [153., 68., 91., 18.],
-        if s.mode == Mode::Solid {
-            "Solid  ▾"
-        } else {
-            "Gradient  ▾"
+        match s.mode {
+            Mode::Solid => "Solid  ▾",
+            Mode::Gradient => "Gradient  ▾",
+            Mode::Mix => "Weighted mix  ▾",
         },
         Control::ModePicker,
         true,
@@ -650,6 +671,7 @@ fn materials(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
                 );
             }
         }
+        Mode::Mix => mix_materials(p, h, s),
         Mode::Gradient => {
             p.button(
                 [248., 68., 124., 18.],
@@ -714,6 +736,12 @@ fn materials(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
             Control::Mode(Mode::Gradient),
             true,
         );
+        p.button(
+            [153., 120., 91., 15.],
+            "Weighted mix",
+            Control::Mode(Mode::Mix),
+            true,
+        );
     } else if s.choosing_gradient {
         let count = s.gradient_count();
         let max = count.saturating_sub(GRADIENT_ROWS);
@@ -753,6 +781,73 @@ fn materials(p: &mut Panel<'_>, h: &dyn ClientHost, s: &mut State) {
             max,
             GRADIENT_ROWS,
         );
+    }
+}
+
+fn mix_materials(p: &mut Panel<'_>, h: &dyn ClientHost, s: &State) {
+    p.line("Block", 153., 92., 136., MUTED);
+    p.line("Weight", 308., 92., 58., MUTED);
+    for (i, (block, weight)) in s.mix.iter().enumerate() {
+        let y = 103. + i as f32 * 13.;
+        let block_field = Field::MixBlock(i);
+        let weight_field = Field::MixWeight(i);
+        let block_active = s.pick == Some(block_field);
+        let weight_active = s.pick == Some(weight_field);
+        let block = block.strip_prefix("minecraft:").unwrap_or(block);
+        let label = if block_active {
+            &s.input
+        } else if block.is_empty() {
+            "Choose block…"
+        } else {
+            block
+        };
+        let weight = weight.to_string();
+        p.field(
+            [153., y, 148., 13.],
+            label,
+            block_active,
+            Control::Focus(block_field),
+        );
+        p.field(
+            [305., y, 45., 13.],
+            if weight_active { &s.input } else { &weight },
+            weight_active,
+            Control::Focus(weight_field),
+        );
+        p.button([355., y, 17., 13.], "×", Control::RemoveMixBlock(i), true);
+    }
+    p.button(
+        [153., 184., 88., 13.],
+        "Add block",
+        Control::AddMixBlock,
+        s.mix.len() < crate::MIX_SLOTS,
+    );
+    let total: u32 = s.mix.iter().map(|(_, weight)| u32::from(*weight)).sum();
+    p.line(&format!("Total weight {total}"), 247., 187., 124., MUTED);
+    if let Some(Field::MixBlock(i)) = s.pick
+        && !s.input.is_empty()
+        && !s.mode_picker
+    {
+        let matches = s.suggestions();
+        let row = s.suggest.saturating_sub(2);
+        if matches.is_empty() || h.block_state_id(&s.input).is_some() {
+            return;
+        }
+        p.fill([153., 119., 149., 42.], 0xff13242f);
+        for (index, block) in matches.into_iter().enumerate().skip(row).take(3) {
+            let name = block.strip_prefix("minecraft:").unwrap_or(block);
+            let label = if index == s.suggest {
+                format!("› {name}")
+            } else {
+                name.to_owned()
+            };
+            p.button(
+                [154., 119. + 14. * (index - row) as f32, 148., 13.],
+                &label,
+                Control::ChooseMixBlock(i, block.to_owned()),
+                true,
+            );
+        }
     }
 }
 
@@ -946,21 +1041,28 @@ fn clipboard(p: &mut Panel<'_>, s: &State) {
         Control::OpenDialog(Dialog::Open),
         true,
     );
-    for (i, (label, checked, action)) in [
-        ("Copy Air", s.copy_flags.air, Control::CopyAir),
-        ("Copy Dirt", s.copy_flags.dirt, Control::CopyDirt),
-        ("Copy Water", s.copy_flags.water, Control::CopyWater),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        p.check(
-            [10., 152. + 22. * i as f32, 174., 18.],
-            label,
-            checked,
-            action,
-        );
-    }
+    let selected = s.bounds().is_some() && s.permitted;
+    p.button([10., 150., 52., 19.], "Cut", Control::Cut, selected);
+    p.button([66., 150., 55., 19.], "Move", Control::Move, selected);
+    p.button([125., 150., 59., 19.], "Stack", Control::Stack, selected);
+    p.check(
+        [10., 177., 80., 18.],
+        "Copy Air",
+        s.copy_flags.air,
+        Control::CopyAir,
+    );
+    p.check(
+        [94., 177., 90., 18.],
+        "Copy Dirt",
+        s.copy_flags.dirt,
+        Control::CopyDirt,
+    );
+    p.check(
+        [10., 199., 174., 18.],
+        "Copy Water",
+        s.copy_flags.water,
+        Control::CopyWater,
+    );
     let before = p.hits.len();
     p.line("Paste", 198., 54., 174., p.accent);
     let clipboard = s.clipboard.as_ref().filter(|f| !f.cells.is_empty());
@@ -983,9 +1085,15 @@ fn clipboard(p: &mut Panel<'_>, s: &State) {
         clipboard.is_some(),
     );
     p.button(
-        [198., 196., 174., 22.],
-        "Generate Build List",
+        [287., 196., 85., 22.],
+        "Build List",
         Control::BuildList,
+        clipboard.is_some(),
+    );
+    p.button(
+        [198., 196., 85., 22.],
+        "Make Wand",
+        Control::ClipboardWand,
         clipboard.is_some(),
     );
     if let Some(file) = clipboard {
@@ -1009,9 +1117,53 @@ fn file_dialog(p: &mut Panel<'_>, s: &State, dialog: Dialog) {
         Dialog::Save => "Save Selection",
         Dialog::Open => "Copy from File",
         Dialog::BuildList => "Build List",
+        Dialog::Stack => "Stack Selection",
+        Dialog::Placement => "Placement Controls",
     };
     p.line(title, 11., 13., 360., p.accent);
     p.fill([9., 27., WIDTH - 18., 1.], LINE);
+    if dialog == Dialog::Stack {
+        p.line("Additional copies", 13., 48., 150., TEXT);
+        let count = s.stack_count.to_string();
+        let editing = s.pick == Some(Field::StackCount);
+        p.field(
+            [156., 42., 70., 20.],
+            if editing { &s.input } else { &count },
+            editing,
+            Control::Focus(Field::StackCount),
+        );
+        p.line("Direction", 13., 83., 140., TEXT);
+        p.button(
+            [156., 77., 114., 20.],
+            &format!("{}  ›", workflow::STACK_DIRECTIONS[s.stack_direction].0),
+            Control::StackDirection,
+            true,
+        );
+        p.line(
+            "Copies repeat edge to edge and use your Copy options.",
+            13.,
+            124.,
+            355.,
+            MUTED,
+        );
+        p.button(
+            [181., 196., 79., 22.],
+            "Cancel",
+            Control::CancelDialog,
+            true,
+        );
+        p.primary(
+            [269., 196., 103., 22.],
+            "Preview Stack",
+            Control::StackPreview,
+            true,
+        );
+        return;
+    }
+    if dialog == Dialog::Placement {
+        placement_panel(p, s);
+        return;
+    }
     if dialog == Dialog::BuildList {
         let page = s.file_page.min(s.build_rows.len().saturating_sub(1) / 10);
         for (i, row) in s.build_rows.iter().skip(page * 10).take(10).enumerate() {
@@ -1114,6 +1266,104 @@ fn file_dialog(p: &mut Panel<'_>, s: &State, dialog: Dialog) {
     }
 }
 
+fn placement_panel(p: &mut Panel<'_>, s: &State) {
+    let enabled = s.placement.is_some();
+    for (i, (label, key)) in [
+        ("Rotate Y", "rotate"),
+        ("Rotate X", "rotate_x"),
+        ("Rotate Z", "rotate_z"),
+        ("Mirror", "mirror"),
+        ("Invert", "invert"),
+        ("Ghost", "overlay"),
+        ("Nudge left", "nudge_west"),
+        ("Nudge right", "nudge_east"),
+        ("Lock / release", "anchor"),
+        ("Nudge forward", "nudge_north"),
+        ("Nudge back", "nudge_south"),
+        ("Nudge up", "nudge_up"),
+        ("Nudge down", "nudge_down"),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let x = 10. + 121. * (i % 3) as f32;
+        let y = 41. + 26. * (i / 3) as f32;
+        if let Some(action) = crate::shortcuts::control(key) {
+            p.button([x, y, 117., 20.], label, action, enabled);
+        }
+    }
+    p.button(
+        [10., 196., 106., 22.],
+        "Back to Preview",
+        Control::CancelDialog,
+        enabled,
+    );
+    if let Some(cancel) = crate::shortcuts::control("cancel_placement") {
+        p.button([122., 196., 106., 22.], "Cancel Placement", cancel, enabled);
+    }
+    if let Some(place) = crate::shortcuts::control("place") {
+        p.primary([234., 196., 138., 22.], "Apply Placement", place, enabled);
+    }
+}
+
+fn draw_radial(s: &mut State, draw: &mut dyn DrawContext, mouse: [f32; 2]) {
+    let Some(radial) = s.radial.as_mut() else {
+        return;
+    };
+    let [cx, cy] = *radial.origin.get_or_insert(mouse);
+    radial.mouse = Some(mouse);
+    let choice = radial.choice();
+    let theme = s.settings.theme;
+    let accent = theme.palette().1;
+    let divides = |x: i32, y: i32| {
+        if x.abs() >= y.abs() {
+            if x > 0 { 1 } else { 3 }
+        } else if y > 0 {
+            2
+        } else {
+            0
+        }
+    };
+    for y in -58_i32..=58 {
+        let color = |x: i32| {
+            let distance = x * x + y * y;
+            if distance > 58 * 58 || distance < 18 * 18 || (x.abs() - y.abs()).abs() <= 1 {
+                return 0;
+            }
+            if Some(divides(x, y)) == choice {
+                accent
+            } else {
+                theme.surface(0xf0203642)
+            }
+        };
+        let mut start = -58;
+        let mut previous = color(start);
+        for x in -57..=59 {
+            let current = color(x);
+            if current != previous {
+                if previous != 0 {
+                    draw.fill(
+                        [cx + start as f32, cy + y as f32, (x - start) as f32, 1.],
+                        previous,
+                    );
+                }
+                start = x;
+                previous = current;
+            }
+        }
+    }
+    for (i, (label, _, _)) in crate::shortcuts::RADIAL.iter().enumerate() {
+        let [x, y] = [[0., -40.], [39., 0.], [0., 40.], [-39., 0.]][i];
+        let w = draw.text_width(label);
+        draw.text(
+            label,
+            [cx + x - w / 2., cy + y - 4.],
+            if Some(i) == choice { 0xff14212a } else { TEXT },
+            false,
+        );
+    }
+}
+
 fn pager(p: &mut Panel<'_>, page: usize, pages: usize) {
     if pages <= 1 {
         return;
@@ -1162,11 +1412,7 @@ fn hotkeys(p: &mut Panel<'_>, h: &dyn ClientHost, s: &State) {
 }
 
 pub fn key_label(h: &dyn ClientHost, id: &str) -> String {
-    let Some((key, mods)) = h
-        .mod_key_mapping(crate::CLIENT_ID, id)
-        .ok()
-        .and_then(|m| m.binding(h).ok())
-    else {
+    let Some((key, mods)) = h.mod_key(crate::CLIENT_ID, id) else {
         return "Unavailable".into();
     };
     if key == "key.keyboard.unknown" {
@@ -1194,7 +1440,7 @@ pub fn key_label(h: &dyn ClientHost, id: &str) -> String {
             "Alt+"
         });
     }
-    label.push_str(&match key {
+    label.push_str(&match key.as_str() {
         "key.mouse.left" => "Left click".into(),
         "key.mouse.right" => "Right click".into(),
         "key.mouse.middle" => "Middle click".into(),
@@ -1253,14 +1499,16 @@ pub fn hud(h: &dyn ClientHost, s: &State, d: &mut dyn DrawContext) {
     }
     if let Some(held) = &s.held_wand {
         let preview = s.wand_preview == Some(held.wand.id);
-        let mut rows = vec![
-            (
-                "Right-click".into(),
-                if preview { "Place" } else { "Preview" },
-            ),
-            ("Shift+Left-click".into(), "Shrink"),
-            ("Shift+Right-click".into(), "Grow"),
-        ];
+        let mut rows = vec![(
+            "Right-click".into(),
+            if preview { "Place" } else { "Preview" },
+        )];
+        if !held.wand.clipboard {
+            rows.extend([
+                ("Shift+Left-click".into(), "Shrink"),
+                ("Shift+Right-click".into(), "Grow"),
+            ]);
+        }
         if preview {
             rows.extend([
                 (key_label(h, "rotate"), "Rotate Y"),
@@ -1283,11 +1531,14 @@ pub fn hud(h: &dyn ClientHost, s: &State, d: &mut dyn DrawContext) {
     let heading = match placement {
         Placement::A => "Above A",
         Placement::B => "Above B",
+        Placement::Free | Placement::Locked if s.move_source.is_some() => "Move selection",
         Placement::Free => "Free placement",
         Placement::Locked => "Anchor locked",
+        Placement::Stack => "Stack preview",
     };
     let rows = [
         (key_label(h, "place"), "Place"),
+        (key_label(h, "placement_options"), "Placement controls"),
         (key_label(h, "rotate"), "Rotate Y"),
         (key_label(h, "rotate_x"), "Rotate X"),
         (key_label(h, "rotate_z"), "Rotate Z"),

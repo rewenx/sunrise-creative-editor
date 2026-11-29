@@ -6,8 +6,7 @@ pub fn solid_block(h: &dyn Host, name: &str, state: BlockState) -> bool {
     let name = edit::block(name);
     edit::is_air(name)
         || (!matches!(name, "minecraft:water" | "minecraft:lava")
-            && state
-                .outline(&h.block_states())
+            && h.state_outline(state)
                 .is_some_and(|boxes| boxes == [[0., 0., 0., 1., 1., 1.]]))
 }
 
@@ -79,15 +78,21 @@ impl Primitive {
                 edit::gradient_range(bounds, direction),
                 dithering,
             )),
-            FillStyle::Solid => None,
+            FillStyle::Weighted { weights } if !edit::valid_weights(&weights, materials.len()) => {
+                return Err("Enter a positive weight for each mix block".into());
+            }
+            FillStyle::Solid | FillStyle::Weighted { .. } => None,
         };
         let cells = bounds
             .cells()
             .filter(|&point| self.contains(point, size))
             .map(|point| {
-                let index = gradient.map_or(0, |(direction, range, dithering)| {
-                    edit::gradient_index(point, direction, range, materials.len(), dithering)
-                });
+                let index = match style {
+                    FillStyle::Weighted { weights } => edit::weighted_index(point, &weights),
+                    _ => gradient.map_or(0, |(direction, range, dithering)| {
+                        edit::gradient_index(point, direction, range, materials.len(), dithering)
+                    }),
+                };
                 let interior = hollow
                     && (0..3).all(|axis| {
                         [-1, 1].into_iter().all(|change| {

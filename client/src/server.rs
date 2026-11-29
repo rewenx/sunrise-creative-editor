@@ -1,7 +1,9 @@
 use crate::{decoration, edit, protocol::*};
 use mod_api::*;
+use mod_flate::read::GzDecoder;
 use mod_serde::{Deserialize, Serialize};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::io::Read;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -17,7 +19,8 @@ pub struct Server {
 #[derive(Default)]
 struct State {
     incoming: HashMap<u128, Incoming>,
-    opening_singleplayer: bool,
+    integrated: bool,
+    local_owner: Option<u128>,
     starter_pending: bool,
 }
 
@@ -45,21 +48,16 @@ struct History {
 }
 
 impl Server {
-    pub fn server_about_to_start(&self, host: &dyn ServerHost, dedicated: bool) {
+    pub fn server_about_to_start(&self, dedicated: bool) {
         let mut state = self.state.lock().unwrap();
-        state.opening_singleplayer = !dedicated;
-        state.starter_pending = !dedicated && new_world(host);
+        state.integrated = !dedicated;
+        state.local_owner = None;
+        state.starter_pending = false;
     }
 
-    pub fn level_save(&self, host: &dyn ServerHost, dimension: &str) {
+    pub fn server_started(&self, host: &dyn ServerHost) {
         let mut state = self.state.lock().unwrap();
-        if state.opening_singleplayer && dimension == "minecraft:overworld" && new_world(host) {
-            state.starter_pending = true;
-        }
-    }
-
-    pub fn server_starting(&self) {
-        self.state.lock().unwrap().opening_singleplayer = false;
+        state.starter_pending = state.integrated && new_world(host);
     }
 
     pub fn register(&self, r: &mut dyn Registrar) {
@@ -71,16 +69,19 @@ impl Server {
     }
 
     pub fn server_tick(&self, host: &mut dyn ServerHost, _: &mut ServerTickEvent) {
+        let Some(uuid) = self.state.lock().unwrap().local_owner else {
+            return;
+        };
         let Some(owner) = host
             .players()
             .server_players()
             .into_iter()
-            .find(|player| player.is_singleplayer_owner(host))
+            .find(|player| player.uuid() == uuid)
         else {
             return;
         };
         if std::mem::take(&mut self.state.lock().unwrap().starter_pending) {
-            crate::orb::give_starter(host, owner);
+            let _ = crate::orb::give(host, owner, Grant::Orb);
         }
         let Some(root) = host.world_dir() else {
             return;
@@ -104,6 +105,24 @@ impl Server {
         }
     }
 
+    pub fn capture_local_owner(&self, host: &dyn ClientHost, player: PlayerRef) {
+        let mut state = self.state.lock().unwrap();
+        if state.integrated
+            && state.local_owner.is_none()
+            && host
+                .client_session()
+                .client_server()
+                .is_some_and(|server| server.integrated_local)
+        {
+            state.local_owner = Some(player.uuid());
+        }
+    }
+
+    fn authorized(&self, host: &dyn ServerHost, player: PlayerRef) -> Result<(), String> {
+        let local = self.state.lock().unwrap().local_owner == Some(player.uuid());
+        authorized(host, player, local)
+    }
+
     pub fn player_logged_out(&self, _: &mut dyn ServerHost, event: &mut PlayerLoggedOutEvent<'_>) {
         let mut state = self.state.lock().unwrap();
         state.incoming.remove(&event.player);
@@ -115,12 +134,43 @@ impl Server {
 }
 
 fn new_world(host: &dyn ServerHost) -> bool {
-    host.world_dir().is_some_and(|root| {
-        ["level.dat", "level.dat_old"].iter().all(|name| {
-            std::fs::symlink_metadata(root.join(name))
-                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
-        })
-    })
+    let Some(root) = host.world_dir() else {
+        return false;
+    };
+    if !std::fs::symlink_metadata(root.join("level.dat_old"))
+        .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+    {
+        return false;
+    }
+
+    // Nightly writes the first level.dat before the server-started hook, at game time zero.
+    const MAX_METADATA: usize = 1024 * 1024;
+    let Ok(compressed) = read_limit(&root.join("level.dat"), MAX_METADATA) else {
+        return false;
+    };
+    let mut data = Vec::new();
+    if GzDecoder::new(compressed.as_slice())
+        .take(MAX_METADATA as u64 + 1)
+        .read_to_end(&mut data)
+        .is_err()
+        || data.len() > MAX_METADATA
+    {
+        return false;
+    }
+    let [10, high, low, ..] = data.as_slice() else {
+        return false;
+    };
+    let name_end = 3 + usize::from(u16::from_be_bytes([*high, *low]));
+    if name_end >= data.len() {
+        return false;
+    }
+    data[name_end - 1] = 10;
+    Tag::from_network_bytes(&data[name_end - 1..], Some(MAX_METADATA as u64)).is_ok_and(
+        |(tag, used)| {
+            used == data.len() - name_end + 1
+                && tag.get("Data").and_then(|level| level.get("Time")) == Some(&Tag::Long(0))
+        },
+    )
 }
 
 struct Receiver(Server);
@@ -137,7 +187,7 @@ impl IPayloadHandler for Receiver {
             return Ok(());
         };
         let id = part.id;
-        let result = if let Err(reason) = authorized(host, player) {
+        let result = if let Err(reason) = self.0.authorized(host, player) {
             reply(id, DENIED, 0, &reason)
         } else {
             let Some(bytes) = self.0.receive(player.uuid(), part) else {
@@ -201,7 +251,7 @@ impl Server {
 
     fn run(&self, host: &mut dyn ServerHost, player: PlayerRef, message: Envelope) -> Reply {
         let id = message.id;
-        if let Err(reason) = authorized(host, player) {
+        if let Err(reason) = self.authorized(host, player) {
             return reply(id, DENIED, 0, &reason);
         }
         self.run_edit(host, player, message)
@@ -225,6 +275,10 @@ impl Server {
         }
         let uuid = player.uuid();
         match message.action {
+            Action::Grant(grant) => {
+                let text = crate::orb::give(h, player, grant)?;
+                Ok(reply(id, GRANTED, 0, &text))
+            }
             Action::Apply { bounds, fill } => commit(
                 h,
                 level,
@@ -243,6 +297,22 @@ impl Server {
                 "Placed",
                 Operation::Paste { blocks },
             ),
+            Action::Transfer { source, blocks } => {
+                let (state, label) = if blocks.is_empty() {
+                    (APPLIED, "Cut")
+                } else {
+                    (PLACED, "Moved")
+                };
+                commit(
+                    h,
+                    level,
+                    uuid,
+                    id,
+                    state,
+                    label,
+                    Operation::Transfer { source, blocks },
+                )
+            }
             Action::Undo | Action::Redo => {
                 let reverse = matches!(message.action, Action::Undo);
                 let path = history_path(h, uuid, &dimension)?;
@@ -319,13 +389,13 @@ fn reply(id: u64, state: u8, count: usize, message: &str) -> Reply {
     }
 }
 
-fn authorized(h: &dyn ServerHost, player: PlayerRef) -> Result<(), String> {
+fn authorized(h: &dyn ServerHost, player: PlayerRef, local: bool) -> Result<(), String> {
     if player.game_mode(h) != Some(GameMode::Creative)
         && player.permission_level(h).unwrap_or_default() < 2
     {
         return Err("Requires Creative mode or OP to place.".into());
     }
-    if player.is_singleplayer_owner(h) {
+    if local {
         return Ok(());
     }
     if player.permission_level(h).unwrap_or_default() < 2 {
@@ -408,6 +478,23 @@ fn state_at(
     Ok((state, name))
 }
 
+fn exposed(h: &dyn ServerHost, level: LevelRef, point: Point) -> bool {
+    (0..3).any(|axis| {
+        [-1, 1].into_iter().any(|step| {
+            let mut neighbor = point;
+            let Some(value) = neighbor[axis].checked_add(step) else {
+                return false;
+            };
+            neighbor[axis] = value;
+            level.is_loaded(h, neighbor)
+                && level
+                    .block_state(h, neighbor)
+                    .and_then(|state| h.block_state_string(state))
+                    .is_some_and(|name| edit::is_air(&name))
+        })
+    })
+}
+
 fn original(
     h: &dyn ServerHost,
     level: LevelRef,
@@ -453,9 +540,16 @@ fn plan(h: &dyn ServerHost, level: LevelRef, op: Operation) -> Result<Vec<Change
                 let matches = if edit::is_air(&name) {
                     fill.include_air
                 } else {
-                    filter.is_empty() || filter.contains(edit::block(&name))
+                    filter.is_empty()
+                        || filter.contains(if fill.exact_states {
+                            name.as_str()
+                        } else {
+                            edit::block(&name)
+                        })
                 };
-                if matches {
+                if matches
+                    && (!fill.exposed_only || (!edit::is_air(&name) && exposed(h, level, pos)))
+                {
                     cells.push((pos, name));
                     states.push(state);
                 }
@@ -477,6 +571,45 @@ fn plan(h: &dyn ServerHost, level: LevelRef, op: Operation) -> Result<Vec<Change
                     },
                 )?);
             }
+        }
+        Operation::Transfer { source, blocks } => {
+            if source.is_empty() || source.len() > MAX_EDIT || blocks.len() > MAX_EDIT {
+                return Err("Transfer supports at most 65,536 positions".into());
+            }
+            let mut next = BTreeMap::new();
+            for (pos, expected) in source {
+                if next.contains_key(&pos) {
+                    return Err(format!("Duplicate source position {pos:?}"));
+                }
+                let (state, name) = state_at(h, level, pos)?;
+                let current = original(h, level, pos, state, name)?;
+                if !data_equal(&expected, &current)? {
+                    return Err(format!(
+                        "The source changed at {pos:?}. Preview the edit again."
+                    ));
+                }
+                next.insert(
+                    pos,
+                    Voxel {
+                        state: edit::AIR.into(),
+                        decoration: None,
+                    },
+                );
+            }
+            let mut seen = HashSet::with_capacity(blocks.len());
+            for (pos, voxel) in blocks {
+                if !seen.insert(pos) {
+                    return Err(format!("Duplicate destination position {pos:?}"));
+                }
+                next.insert(pos, voxel);
+            }
+            return plan(
+                h,
+                level,
+                Operation::Paste {
+                    blocks: next.into_iter().collect(),
+                },
+            );
         }
         Operation::Paste { blocks } => {
             if blocks.len() > MAX_EDIT {
@@ -563,68 +696,37 @@ fn data_equal(expected: &Voxel, current: &Voxel) -> Result<bool, String> {
     Ok(get(expected)? == get(current)?)
 }
 
-fn apply(
+#[derive(Default)]
+struct EditBatch {
+    edit: BlockEdit,
+    palette: HashMap<BlockState, u32>,
+}
+
+impl EditBatch {
+    fn push(&mut self, [x, y, z]: Point, state: BlockState) {
+        let block = *self.palette.entry(state).or_insert_with(|| {
+            let index = self.edit.palette.len() as u32;
+            self.edit.palette.push(state);
+            index
+        });
+        self.edit.runs.push(BlockRun {
+            x,
+            y,
+            z,
+            height: 1,
+            surface: None,
+            block,
+            only: None,
+        });
+    }
+}
+
+fn write_decorations(
     h: &mut dyn ServerHost,
     level: LevelRef,
-    changes: &[Change],
-    reverse: bool,
+    decorations: Vec<(Point, Compound, &str)>,
 ) -> Result<(), String> {
     h.transaction(|h, _| {
-        let mut edit = BlockEdit::default();
-        let mut palette = HashMap::new();
-        let mut decorations = Vec::new();
-        for change in changes {
-            let (want, next) = if reverse {
-                (&change.after, &change.before)
-            } else {
-                (&change.before, &change.after)
-            };
-            let point = change.point;
-            let (state, name) = state_at(h, level, point)?;
-            let current = original(h, level, point, state, name)?;
-            if !data_equal(want, &current)? {
-                return Err(format!("Edit conflict at {point:?}. Try the edit again"));
-            }
-            let next_id = h
-                .block_state_id(&next.state)
-                .ok_or("A previously used block is unavailable")?;
-            if next_id != state {
-                let index = *palette.entry(next_id).or_insert_with(|| {
-                    let index = edit.palette.len() as u32;
-                    edit.palette.push(next_id);
-                    index
-                });
-                let [x, y, z] = point;
-                edit.runs.push(BlockRun {
-                    x,
-                    y,
-                    z,
-                    height: 1,
-                    surface: None,
-                    block: index,
-                    only: None,
-                });
-            }
-            if decoration::supported(edit::block(&next.state))
-                && (next.decoration.is_some() || next_id == state)
-            {
-                let nbt = next
-                    .decoration
-                    .as_deref()
-                    .map(unpack)
-                    .transpose()?
-                    .unwrap_or_default();
-                decorations.push((point, nbt, edit::block(&next.state)));
-            }
-        }
-        if !edit.runs.is_empty() {
-            let written = level
-                .edit_blocks(h, &edit)
-                .map_err(|e| format!("Sunrise refused the edit: {e:?}"))?;
-            if written != edit.runs.len() as u64 {
-                return Err("A target block was skipped".into());
-            }
-        }
         for (pos, data, id) in decorations {
             let entity = h
                 .block_entity(level, pos)
@@ -642,5 +744,72 @@ fn apply(
         }
         Ok(())
     })
-    .map_err(|error| format!("{error:?}"))
+}
+
+fn apply(
+    h: &mut dyn ServerHost,
+    level: LevelRef,
+    changes: &[Change],
+    reverse: bool,
+) -> Result<(), String> {
+    let mut batch = EditBatch::default();
+    let mut rollback = EditBatch::default();
+    let mut decorations = Vec::new();
+    let mut original_decorations = Vec::new();
+    for change in changes {
+        let (want, next) = if reverse {
+            (&change.after, &change.before)
+        } else {
+            (&change.before, &change.after)
+        };
+        let point = change.point;
+        let (state, name) = state_at(h, level, point)?;
+        let current = original(h, level, point, state, name)?;
+        if !data_equal(want, &current)? {
+            return Err(format!("Edit conflict at {point:?}. Try the edit again"));
+        }
+        let next_id = h
+            .block_state_id(&next.state)
+            .ok_or("A previously used block is unavailable")?;
+        if next_id != state {
+            batch.push(point, next_id);
+            rollback.push(point, state);
+            if let Some(data) = current.decoration.as_deref() {
+                original_decorations.push((point, unpack(data)?, edit::block(&want.state)));
+            }
+        }
+        if decoration::supported(edit::block(&next.state))
+            && (next.decoration.is_some() || next_id == state)
+        {
+            let data = next
+                .decoration
+                .as_deref()
+                .map(unpack)
+                .transpose()?
+                .unwrap_or_default();
+            decorations.push((point, data, edit::block(&next.state)));
+        }
+    }
+    if batch.edit.runs.is_empty() {
+        return write_decorations(h, level, decorations);
+    }
+    let dimension = level.dimension_id();
+    let written = h
+        .edit_blocks(dimension, &batch.edit)
+        .map_err(|e| format!("Sunrise refused the edit: {e}"))?;
+    let result = if written == batch.edit.runs.len() as u64 {
+        write_decorations(h, level, decorations)
+    } else {
+        Err("A target block was skipped".into())
+    };
+    if let Err(error) = result {
+        // This Nightly journals decoration updates, while bulk block writes apply immediately.
+        h.edit_blocks(dimension, &rollback.edit)
+            .and_then(|_| write_decorations(h, level, original_decorations))
+            .map_err(|rollback_error| {
+                format!("{error}. Could not restore the original blocks: {rollback_error}")
+            })?;
+        return Err(error);
+    }
+    Ok(())
 }
